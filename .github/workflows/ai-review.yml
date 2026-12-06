@@ -59,6 +59,14 @@ on:
           keep testing the pipelines while a release is broken.'
         required: false
         type: string
+      model:
+        description: >-
+          'LLM model for both pipelines. Default MiniMax-M3. MiniMax-M3.1-Flash
+          needs pipeline-action >= v0.4.15 and the adapter effort fix; keep M3
+          until that release is pinned.'
+        required: false
+        type: string
+        default: 'MiniMax-M3'
       code_diff:
         description: >-
           'Review this diff instead of the one the pull request carries. Used
@@ -86,6 +94,11 @@ on:
         description: 'Install this CLI version instead of the newest. Unset installs the newest.'
         required: false
         type: string
+      model:
+        description: 'LLM model. Default MiniMax-M3; M3.1-Flash needs the effort fix and a newer action pin.'
+        required: false
+        type: string
+        default: 'MiniMax-M3'
 
 concurrency:
   group: ai-review-${{ github.event.pull_request.number || github.ref }}
@@ -207,18 +220,28 @@ jobs:
           # step's output, so the two cannot disagree: the action registers
           # one provider, and a stage that asks for another one is refused.
           PROVIDER: minimax
-          MODEL: MiniMax-M3
+          MODEL: ${{ inputs.model || 'MiniMax-M3' }}
         run: |
           set -euo pipefail
           if [ -n "$PROVIDED" ]; then
-            printf '%s' "${PROVIDED:0:48000}" > /tmp/d.txt
+            FULL="$PROVIDED"
           else
             git fetch --no-tags origin "$BASE" "$HEAD" 2>/dev/null || true
             D=$(git diff --no-color "$BASE...$HEAD" 2>/dev/null || true)
             [ -n "$D" ] || D=$(git diff --no-color HEAD~1 HEAD 2>/dev/null || true)
             [ -n "$D" ] || D="(empty diff)"
-            printf '%s' "${D:0:48000}" > /tmp/d.txt
+            FULL="$D"
           fi
+          printf '%s' "${FULL:0:48000}" > /tmp/d.txt
+          FILES_TOTAL=$(printf '%s' "$FULL" | grep -c '^diff --git ' || true)
+          FILES_REVIEWED=$(grep -c '^diff --git ' /tmp/d.txt || true)
+          TRUNCATED=false
+          if [ "${#FULL}" -gt 48000 ]; then TRUNCATED=true; fi
+          {
+            echo "files_total=$FILES_TOTAL"
+            echo "files_reviewed=$FILES_REVIEWED"
+            echo "truncated=$TRUNCATED"
+          } >> "$GITHUB_OUTPUT"
           python3 -c "
           import json, os
           d = open('/tmp/d.txt', encoding='utf-8', errors='replace').read()
@@ -556,6 +579,10 @@ jobs:
           COUNTS: ${{ steps.count.outputs.breakdown || 'n/a' }}
           TOTAL: ${{ steps.count.outputs.total || '0' }}
           SKIPPED: ${{ steps.count.outputs.skipped || '0' }}
+          DIFF_FILES_TOTAL: ${{ steps.diff.outputs.files_total || '0' }}
+          DIFF_FILES_REVIEWED: ${{ steps.diff.outputs.files_reviewed || '0' }}
+          DIFF_TRUNCATED: ${{ steps.diff.outputs.truncated || 'false' }}
+          MODEL: ${{ steps.diff.outputs.model || 'unknown' }}
           CWE_REPORT: ${{ steps.cwe.outputs.report || '{}' }}
           RUN_STATUS: ${{steps.review_retry.outputs.status || steps.review.outputs.status}}
           FAILED_COUNT: ${{ steps.review_retry.outputs.failed_count || steps.review.outputs.failed_count || '0' }}
@@ -584,9 +611,13 @@ jobs:
                 let cwe = {};
                 try { cwe = JSON.parse(process.env.CWE_REPORT || '{}'); } catch {}
                 b += `| Metric | Value |\n|---|---:|\n`;
+                b += `| Model | \`${process.env.MODEL || 'unknown'}\` |\n`;
                 b += `| Duration | ${(Number(process.env.DURATION || 0) / 1000).toFixed(1)}s |\n`;
                 b += `| Findings | ${process.env.TOTAL || '0'} (${process.env.COUNTS || 'n/a'}) |\n`;
                 b += `| Market-equivalent cost | ${process.env.COST || '0'} USDC |\n`;
+                if (process.env.DIFF_TRUNCATED === 'true') {
+                  b += `| Coverage | reviewed ${process.env.DIFF_FILES_REVIEWED || '?'}/${process.env.DIFF_FILES_TOTAL || '?'} files — diff truncated at 48 KB |\n`;
+                }
                 if (process.env.RUN_STATUS === 'failed') {
                   const n = Number(process.env.FAILED_COUNT || 0);
                   b += `| Gate | failed — ${n} finding${n === 1 ? '' : 's'} at or above ${process.env.MAX_SEVERITY || 'the threshold'} |\n`;
