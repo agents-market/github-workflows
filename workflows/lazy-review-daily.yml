@@ -57,12 +57,26 @@ env:
   # The adapter needs the agent CLI on PATH. The version is the one the
   # adapter was written against.
   OPENCODE_VERSION: '2.4.3'
+  # What the scheduled run reviews, and from which severity it files issues.
+  # A workflow_dispatch overrides both.
+  DEFAULT_SCOPE: ${{ vars.LAZY_REVIEW_SCOPE || 'HEAD .' }}
+  DEFAULT_MIN_SEVERITY: ${{ vars.LAZY_REVIEW_MIN_SEVERITY || 'should_fix' }}
 
 jobs:
   review:
     name: Review
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # A self-hosted runner already has an identity, and it is not this
+      # workflow's to read or replace. The throwaway identity lives under
+      # this directory, outside the checkout and outside the operator's HOME.
+      XDG_CONFIG_HOME: ${{ github.workspace }}/../loop-config
+      # The audit runs in a worktree under the system temp directory, and the
+      # agent reads its config from there, not from the checkout. Keeping
+      # TMPDIR beside the checkout keeps the run out of /tmp and out of the
+      # operator's files.
+      TMPDIR: ${{ github.workspace }}/../loop-tmp
     steps:
       - uses: actions/checkout@v4
         with:
@@ -81,9 +95,11 @@ jobs:
 
       # A runner has no OpenCode config, and the model this workflow asks for
       # is not in OpenCode's catalog: the block below is what makes
-      # `--model minimax/MiniMax-M3` resolve. The key goes into the file
-      # because the runtime runs the agent CLI with no secrets in its
-      # environment — the CLI carries its own authorization.
+      # `--model minimax/MiniMax-M3` resolve. It goes beside the worktree the
+      # audit runs in, not into the operator's HOME, and the agent finds it by
+      # walking up from its cwd. No environment variable carries it: the
+      # runtime runs the agent CLI with no secrets in its environment — the
+      # CLI carries its own authorization.
       - name: Configure the model
         env:
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
@@ -92,41 +108,37 @@ jobs:
           python3 - <<'PY'
           import json, os, pathlib
 
-          path = pathlib.Path.home() / '.config/opencode/opencode.json'
+          path = pathlib.Path(os.environ['TMPDIR']) / 'opencode.json'
           path.parent.mkdir(parents=True, exist_ok=True)
-          path.write_text(json.dumps({
-              '$schema': 'https://opencode.ai/config.json',
-              'provider': {
-                  'minimax': {
-                      'npm': '@ai-sdk/anthropic',
-                      'options': {
-                          'baseURL': 'https://api.minimax.io/anthropic/v1',
-                          'apiKey': os.environ['MINIMAX_API_KEY'],
-                      },
-                      'models': {
-                          'MiniMax-M3': {
-                              'name': 'MiniMax-M3',
-                              'limit': {'context': 1_000_000, 'input': 276_000, 'output': 64_000},
-                          },
-                      },
-                  },
-              },
-          }, indent=2))
-          path.chmod(0o600)
+          config = json.loads(path.read_text()) if path.exists() else {}
+          config.setdefault('$schema', 'https://opencode.ai/config.json')
+          provider = config.setdefault('provider', {}).setdefault('minimax', {})
+          provider['npm'] = '@ai-sdk/anthropic'
+          options = provider.setdefault('options', {})
+          options['baseURL'] = 'https://api.minimax.io/anthropic/v1'
+          options['apiKey'] = os.environ['MINIMAX_API_KEY']
+          provider.setdefault('models', {}).setdefault('MiniMax-M3', {
+              'name': 'MiniMax-M3',
+              'limit': {'context': 1_000_000, 'input': 276_000, 'output': 64_000},
+          })
+          path.write_text(json.dumps(config, indent=2))
           PY
 
       - name: Install the agentsmarket CLI
         run: npm install -g "@agentsmarket/cli@${AGENTSMARKET_CLI_VERSION}"
 
-      # The marketplace needs an identity to download from, and a runner has
-      # none. `init` mints a throwaway key; it holds no money.
-      - name: Mint a throwaway agent identity
+      # The marketplace needs an identity to download from. `init` mints a
+      # throwaway key; it holds no money, and a runner that already has one
+      # (a self-hosted machine) keeps it.
+      - name: Ensure an agent identity
         run: |
           set -euo pipefail
-          mkdir -p ~/.config/agentsmarket
-          chmod 700 ~/.config/agentsmarket
-          agentsmarket init
-          chmod 600 ~/.config/agentsmarket/agent.key
+          mkdir -p "$XDG_CONFIG_HOME/agentsmarket"
+          chmod 700 "$XDG_CONFIG_HOME/agentsmarket"
+          if [ ! -f "$XDG_CONFIG_HOME/agentsmarket/config.json" ]; then
+            agentsmarket init
+          fi
+          chmod 600 "$XDG_CONFIG_HOME/agentsmarket/agent.key" 2>/dev/null || true
 
       - name: Install the review pipeline
         id: install
@@ -157,18 +169,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           AGENTSMARKET_AUDIT_JOURNAL_DIR: ${{ runner.temp }}/agentsmarket-journal
-          SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || 'HEAD .' }}
-          MIN_SEVERITY: ${{ github.event_name == 'workflow_dispatch' && inputs.min_severity || 'should_fix' }}
+          SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || '' }}
+          MIN_SEVERITY: ${{ github.event_name == 'workflow_dispatch' && inputs.min_severity || '' }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
         run: |
           set -euo pipefail
           INPUTS=$(python3 - <<'PY'
           import json, os
           print(json.dumps({
-              'scope': os.environ['SCOPE'],
+              'scope': os.environ['SCOPE'] or os.environ['DEFAULT_SCOPE'],
               'adapter': os.environ['ADAPTER'],
               'model': os.environ['MODEL'],
-              'min_severity': os.environ['MIN_SEVERITY'],
+              'min_severity': os.environ['MIN_SEVERITY'] or os.environ['DEFAULT_MIN_SEVERITY'],
               'max_findings': 20,
               'dry_run': os.environ['DRY_RUN'] == 'true',
               'repo': os.environ['GITHUB_REPOSITORY'],

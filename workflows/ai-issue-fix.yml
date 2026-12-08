@@ -71,6 +71,10 @@ jobs:
     name: Fix the finding
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      # The throwaway identity lives here, not in a self-hosted runner's HOME:
+      # the operator's identity is not this workflow's to read or replace.
+      XDG_CONFIG_HOME: ${{ github.workspace }}/../loop-config
     outputs:
       pr_ready: ${{ steps.apply.outputs.pr_ready }}
       branch: ${{ steps.meta.outputs.branch }}
@@ -90,13 +94,15 @@ jobs:
       - name: Install the agentsmarket CLI
         run: npm install -g "@agentsmarket/cli@${AGENTSMARKET_CLI_VERSION}"
 
-      - name: Mint a throwaway agent identity
+      - name: Ensure an agent identity
         run: |
           set -euo pipefail
-          mkdir -p ~/.config/agentsmarket
-          chmod 700 ~/.config/agentsmarket
-          agentsmarket init
-          chmod 600 ~/.config/agentsmarket/agent.key
+          mkdir -p "$XDG_CONFIG_HOME/agentsmarket"
+          chmod 700 "$XDG_CONFIG_HOME/agentsmarket"
+          if [ ! -f "$XDG_CONFIG_HOME/agentsmarket/config.json" ]; then
+            agentsmarket init
+          fi
+          chmod 600 "$XDG_CONFIG_HOME/agentsmarket/agent.key" 2>/dev/null || true
 
       - name: Install the fix pipeline
         id: install
