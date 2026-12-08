@@ -188,10 +188,20 @@ jobs:
           }))
           PY
           )
-          agentsmarket pipeline call lazy-review --local \
-            --file "${{ steps.install.outputs.path }}" \
-            --no-color \
-            --inputs "$INPUTS" | tee "$RUNNER_TEMP/review.out"
+          # The review is one long model call through the agent CLI. A
+          # provider hiccup kills it at the fifth minute, and a nightly job
+          # that loses a night to a 500 is a job nobody trusts. One retry.
+          for attempt in 1 2; do
+            if agentsmarket pipeline call lazy-review --local \
+              --file "${{ steps.install.outputs.path }}" \
+              --no-color \
+              --inputs "$INPUTS" | tee "$RUNNER_TEMP/review.out"; then
+              exit 0
+            fi
+            echo "::warning::the review failed on attempt $attempt (the provider or the agent CLI, not the code)"
+            sleep 30
+          done
+          exit 1
 
       - name: Summarize
         if: always()
