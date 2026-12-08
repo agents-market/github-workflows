@@ -1,0 +1,629 @@
+# AI Issue Fix — the fix half of the loop.
+#
+# A `lazy-review` issue appears in your repository. This workflow reads the
+# finding out of it, asks `lazy-fix` for the smallest patch, applies the
+# snippets, runs your tests, and opens a **draft** pull request. It never
+# merges and never pushes to a branch a human owns.
+#
+# Copy this file to `.github/workflows/ai-issue-fix.yml` in your repository
+# and set, in Settings → Secrets and variables → Actions:
+#
+#   secret  MINIMAX_API_KEY        the provider key
+#   variable LAZY_FIX_TEST_COMMAND how to run the tests, e.g. `npm test`
+#
+# Optional variables:
+#
+#   LAZY_FIX_SETUP_COMMAND run before the tests, e.g. `npm ci`
+#   LAZY_FIX_WORKING_DIR   where the tests run, default `.`
+#   LAZY_FIX_TEST_GLOB     the regex a new test path must match to run,
+#                          default `(^|/)tests?/|(^|/)__tests__/`
+#   LAZY_FIX_MAX_OPEN_PRS  the ceiling on open fix pull requests, default 3,
+#                          0 = unlimited
+#   LAZY_FIX_REPO_CONTEXT  what the project is and the conventions to follow
+#   LAZY_FIX_PROVIDER      default `minimax`
+#   LAZY_FIX_MODEL         default `MiniMax-M3`
+#   AGENTSMARKET_CLI_VERSION  pin the CLI instead of `latest`
+#
+# One repository setting has to be on, or the pull request is refused by
+# GitHub: Settings → Actions → General → Workflow permissions → "Allow GitHub
+# Actions to create and approve pull requests".
+#
+# The review job is called explicitly: a pull request opened by GITHUB_TOKEN
+# does not trigger the `pull_request` event, so a review that guards every
+# other pull request would never run on this one.
+name: AI Issue Fix
+
+on:
+  issues:
+    types: [opened]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: 'The number of an agentsmarket-audit issue to fix.'
+        required: true
+        type: number
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  # One fix per issue at a time; two runs of the same issue would race for
+  # the branch.
+  group: ai-issue-fix-${{ github.event.issue.number || inputs.issue_number }}
+  cancel-in-progress: false
+
+env:
+  AGENTSMARKET_CLI_VERSION: ${{ vars.AGENTSMARKET_CLI_VERSION || 'latest' }}
+  LAZY_FIX_VERSION: ''
+  PROVIDER: ${{ vars.LAZY_FIX_PROVIDER || 'minimax' }}
+  MODEL: ${{ vars.LAZY_FIX_MODEL || 'MiniMax-M3' }}
+  TEST_COMMAND: ${{ vars.LAZY_FIX_TEST_COMMAND }}
+  SETUP_COMMAND: ${{ vars.LAZY_FIX_SETUP_COMMAND || '' }}
+  TEST_GLOB: ${{ vars.LAZY_FIX_TEST_GLOB || '(^|/)tests?/|(^|/)__tests__/' }}
+  WORKING_DIR: ${{ vars.LAZY_FIX_WORKING_DIR || '.' }}
+  MAX_OPEN_PRS: ${{ vars.LAZY_FIX_MAX_OPEN_PRS || '3' }}
+  REPO_CONTEXT: ${{ vars.LAZY_FIX_REPO_CONTEXT || '' }}
+
+jobs:
+  fix:
+    name: Fix the finding
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      pr_ready: ${{ steps.apply.outputs.pr_ready }}
+      branch: ${{ steps.meta.outputs.branch }}
+      title: ${{ steps.meta.outputs.title }}
+      body: ${{ steps.meta.outputs.body }}
+      diff: ${{ steps.apply.outputs.diff }}
+      reason: ${{ steps.apply.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install the agentsmarket CLI
+        run: npm install -g "@agentsmarket/cli@${AGENTSMARKET_CLI_VERSION}"
+
+      - name: Mint a throwaway agent identity
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.config/agentsmarket
+          chmod 700 ~/.config/agentsmarket
+          agentsmarket init
+          chmod 600 ~/.config/agentsmarket/agent.key
+
+      - name: Install the fix pipeline
+        id: install
+        run: |
+          set -euo pipefail
+          agentsmarket pipeline install "lazy-fix${LAZY_FIX_VERSION:+@$LAZY_FIX_VERSION}"
+          RESOLVED=$(python3 -c "
+          import json
+          lock = json.load(open('.agentsmarket/pipelines/pipeline.lock.yaml'))
+          print(next(p['version'] for p in lock['pipelines'] if p['slug'] == 'lazy-fix'))
+          ")
+          echo "path=.agentsmarket/pipelines/lazy-fix@$RESOLVED/pipeline.yaml" >> "$GITHUB_OUTPUT"
+          agentsmarket pipeline info "lazy-fix@$RESOLVED" | head -8
+
+      # The issue is the input. Only a finding this loop filed is a finding
+      # this loop fixes: the label comes from the review tool, the block comes
+      # from the body writer, and a stranger's issue has neither.
+      - name: Read the finding
+        id: finding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
+          ASSOCIATION: ${{ github.event.issue.author_association }}
+          AUTHOR: ${{ github.event.issue.user.login }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys
+
+          def stop(reason):
+              print(f"::notice::{reason}")
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                  f.write('skip=true\n')
+              sys.exit(0)
+
+          if os.environ.get('EVENT') != 'workflow_dispatch':
+              trusted = (os.environ.get('ASSOCIATION') in ('OWNER', 'MEMBER', 'COLLABORATOR')
+                         or os.environ.get('AUTHOR') in ('github-actions[bot]', 'app/github-actions'))
+              if not trusted:
+                  stop('the issue was not opened by the repository owner or a collaborator')
+
+          raw = subprocess.check_output([
+              'gh', 'issue', 'view', os.environ['ISSUE'], '--repo', os.environ['REPO'],
+              '--json', 'number,title,body,labels',
+          ], text=True)
+          issue = json.loads(raw)
+          labels = [l['name'] for l in issue['labels']]
+          audit = [l for l in labels if l.startswith('agentsmarket-audit:')]
+          if not audit:
+              stop('not an agentsmarket-audit issue')
+          body = issue['body'] or ''
+          match = re.search(r'<!-- agentsmarket-finding -->\s*~~~~json\n(.*?)\n~~~~', body, re.S)
+          if not match:
+              stop('the issue has no machine-readable finding block')
+          finding = json.loads(match.group(1))
+          for key in ('id', 'path', 'severity', 'title'):
+              if not finding.get(key):
+                  stop(f'the finding block has no {key}')
+          with open('/tmp/finding.json', 'w') as f:
+              json.dump(finding, f)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('skip=false\n')
+              f.write(f"label={audit[0]}\n")
+          print(f"finding {finding['id'][:12]} — {finding['severity']} — {finding['path']}:{finding.get('start_line')}")
+          PY
+
+      - name: Check the ceiling and the existing fix
+        id: ceiling
+        if: steps.finding.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
+          MAX: ${{ env.MAX_OPEN_PRS }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TEST_COMMAND" ]; then
+            echo "::error::Set the repository variable LAZY_FIX_TEST_COMMAND — a fix with no test gate is not opened."
+            exit 1
+          fi
+          OPEN=$(gh pr list --repo "$REPO" --state open --json number,labels \
+            --jq '[.[] | select(any(.labels[]; .name == "agentsmarket-fix"))] | length')
+          DUPLICATE=$(gh pr list --repo "$REPO" --state open --json number,body \
+            --jq --arg n "$ISSUE" '[.[] | select(.body | contains("Closes #" + $n))] | length')
+          echo "open fix PRs: $OPEN (ceiling $MAX); existing fix for #$ISSUE: $DUPLICATE"
+          if [ "$DUPLICATE" -gt 0 ]; then
+            echo "::notice::A fix for this issue is already open."
+            echo 'skip=true' >> "$GITHUB_OUTPUT"
+          elif [ "$MAX" -gt 0 ] && [ "$OPEN" -ge "$MAX" ]; then
+            echo "::notice::$OPEN fix pull requests are open; the ceiling is $MAX. Merge one and re-run this workflow."
+            echo 'skip=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      # The model is asked to fix code, not to find it: the caller hands it
+      # the file the finding points at and the tests that cover that file.
+      - name: Collect the source files
+        id: sources
+        if: steps.finding.outputs.skip != 'true' && steps.ceiling.outputs.skip != 'true'
+        env:
+          WORKING_DIR: ${{ env.WORKING_DIR }}
+          REPO_CONTEXT: ${{ env.REPO_CONTEXT }}
+          TEST_COMMAND: ${{ env.TEST_COMMAND }}
+          PROVIDER: ${{ env.PROVIDER }}
+          MODEL: ${{ env.MODEL }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+
+          root = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          finding = json.loads(Path('/tmp/finding.json').read_text())
+          rel = str(finding['path']).replace('\\', '/').strip()
+          while rel.startswith('./'):
+              rel = rel[2:]
+          rel = rel.lstrip('/')
+          source = (root / rel).resolve()
+          if root not in source.parents:
+              raise SystemExit(f'finding path escapes the repository: {rel}')
+          if not source.is_file():
+              raise SystemExit(f'the finding points at a file that is not in the checkout: {rel}')
+
+          def read(path, cap):
+              text = path.read_text(errors='replace')
+              if len(text) > cap:
+                  raise SystemExit(f'{path.relative_to(root)} is larger than {cap} bytes; the fixer does not send it')
+              return text
+
+          stem = source.stem
+          def package_root(path):
+              for parent in [path.parent, *path.parent.parents]:
+                  if (parent / 'package.json').exists():
+                      return parent
+                  if parent == root:
+                      break
+              return root
+          source_package = package_root(source)
+          tests = []
+          for dirpath, dirnames, filenames in os.walk(root):
+              dirnames[:] = [d for d in dirnames if d not in {
+                  '.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.agentsmarket',
+              }]
+              for name in filenames:
+                  path = Path(dirpath) / name
+                  if not re.search(r'\.(test|spec)\.[cm]?[jt]sx?$', name):
+                      continue
+                  try:
+                      text = path.read_text(errors='replace')
+                  except OSError:
+                      continue
+                  if len(text) > 120_000:
+                      continue
+                  score = 0
+                  if stem in path.stem:
+                      score += 3
+                  if package_root(path) == source_package:
+                      score += 2
+                  if re.search(rf"[/'\"]({re.escape(stem)})(\.js|\.ts|\.mjs|\.cjs|\.jsx|\.tsx)?['\"]", text):
+                      score += 5
+                  if score:
+                      tests.append((score, path))
+          tests.sort(key=lambda item: (-item[0], len(item[1].name)))
+
+          files = {rel: read(source, 200_000)}
+          for _, path in tests[:3]:
+              test_rel = path.relative_to(root).as_posix()
+              if test_rel not in files:
+                  files[test_rel] = read(path, 120_000)
+
+          context = os.environ.get('REPO_CONTEXT', '').strip()
+          context = (context + '\n' if context else '') + (
+              'Tests live under tests/ or match *.test.* / *.spec.*; a test placed anywhere else '
+              f'never runs. The caller runs: {os.environ["TEST_COMMAND"]}.'
+          )
+          inputs = {
+              'provider': os.environ['PROVIDER'],
+              'model': os.environ['MODEL'],
+              'finding': finding,
+              'source_files': files,
+              'repo_context': context[:4000],
+              'require_test': True,
+              'max_files': 2,
+          }
+          Path('/tmp/lazy-fix-inputs.json').write_text(json.dumps(inputs))
+          print('source files sent:', ', '.join(files))
+          PY
+
+      # The applier is code and it lives here, in one place: the model writes
+      # snippets, never a diff, and every rule the patch has to obey is
+      # checked before a branch exists.
+      - name: Write the applier
+        if: steps.finding.outputs.skip != 'true' && steps.ceiling.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/apply.py" <<'PY'
+          import difflib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          ROOT = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          WORK = (ROOT / (os.environ.get('WORKING_DIR') or '.')).resolve()
+          finding = json.loads(Path('/tmp/finding.json').read_text())
+          text = Path(os.environ['RESULT_FILE']).read_text(errors='replace')
+          min_confidence = float(os.environ.get('MIN_CONFIDENCE') or 0.5)
+          require_test = (os.environ.get('REQUIRE_TEST') or 'true') == 'true'
+          applied, created = [], []
+
+          def revert():
+              for rel in applied:
+                  subprocess.run(['git', '-C', str(ROOT), 'checkout', '--', rel], check=False)
+              for rel in created:
+                  (ROOT / rel).unlink(missing_ok=True)
+
+          def fail(reason, detail=''):
+              revert()
+              Path('/tmp/last-failure.json').write_text(json.dumps({'reason': reason, 'detail': detail[:4000]}))
+              print(f'::warning::{reason}')
+              sys.exit(1)
+
+          def emit(name, value):
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                  f.write(f'{name}<<AGENTSMARKET_EOF\n{value}\nAGENTSMARKET_EOF\n')
+
+          def last_answer(raw):
+              clean = re.sub(r'\x1b\[[0-9;]*m', '', raw)
+              clean = re.sub(r'(?m)^\s*│ ?', '', clean)
+              decoder, found, i = json.JSONDecoder(), None, 0
+              while True:
+                  j = clean.find('{', i)
+                  if j < 0:
+                      return found
+                  try:
+                      obj, i = decoder.raw_decode(clean, j)
+                  except Exception:
+                      i = j + 1
+                      continue
+                  if isinstance(obj, dict) and 'analysis' in obj and 'fix' in obj:
+                      found = obj
+
+          answer = last_answer(text)
+          if not answer:
+              fail('the pipeline returned no patch')
+          analysis, fix = answer.get('analysis') or {}, answer.get('fix') or {}
+          if not analysis.get('is_real'):
+              fail('the finding is not real in the current checkout', analysis.get('explanation', ''))
+          if not analysis.get('fixable'):
+              fail('the finding is not mechanically fixable', analysis.get('explanation', ''))
+          if float(fix.get('confidence') or 0) < min_confidence:
+              fail(f"the fix confidence {fix.get('confidence')} is below {min_confidence}")
+          edits = fix.get('edits') or []
+          if not edits:
+              fail('the patch has no edits')
+
+          def clean_rel(value):
+              rel = str(value or '').replace('\\', '/').strip()
+              while rel.startswith('./'):
+                  rel = rel[2:]
+              return rel.lstrip('/')
+
+          source_rel = clean_rel(finding.get('path'))
+          try:
+              analyzed_line = int(analysis.get('line')) if analysis.get('line') else None
+          except (TypeError, ValueError):
+              analyzed_line = None
+          spans, changed_lines = [], []
+          by_file = {}
+          for edit in edits:
+              rel = clean_rel(edit.get('file'))
+              if not rel or '..' in Path(rel).parts:
+                  fail(f'edit path escapes the repository: {rel}')
+              by_file.setdefault(rel, []).append(edit)
+          for rel, file_edits in by_file.items():
+              path = (ROOT / rel).resolve()
+              if ROOT not in path.parents or not path.is_file():
+                  fail(f'edit file is not in the checkout: {rel}')
+              content = path.read_text()
+              planned = []
+              for edit in file_edits:
+                  old = edit.get('old_snippet') or ''
+                  new = edit.get('new_snippet') or ''
+                  if not old.strip():
+                      fail(f'{rel}: empty old_snippet')
+                  count = content.count(old)
+                  if count != 1:
+                      fail(f'{rel}: old_snippet occurs {count} times, not once')
+                  index = content.index(old)
+                  # The line numbers are computed against the original file:
+                  # an edit above the analyzed line shifts it, and a check
+                  # against the shifted number would reject a correct patch.
+                  start = content[:index].count('\n') + 1
+                  end = start + old.count('\n')
+                  planned.append((index, index + len(old), old, new, start, end))
+                  for line in difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm=''):
+                      if line.startswith(('+++', '---')):
+                          continue
+                      if line.startswith(('+', '-')):
+                          changed_lines.append(line[1:])
+              planned.sort()
+              for first, second in zip(planned, planned[1:]):
+                  if first[1] > second[0]:
+                      fail(f'{rel}: two edits overlap')
+              updated = content
+              for index, end_index, old, new, _, _ in reversed(planned):
+                  updated = updated[:index] + new + updated[end_index:]
+              path.write_text(updated)
+              applied.append(rel)
+              spans.extend((rel, start, end) for _, _, _, _, start, end in planned)
+
+          if not any(rel == source_rel for rel, _, _ in spans):
+              fail(f'no edit touches the file the finding points at ({source_rel})')
+          if analyzed_line and not any(
+              rel == source_rel and start <= analyzed_line <= end for rel, start, end in spans
+          ):
+              fail(f'the edit does not change the analyzed line {analyzed_line}')
+          meaningful = [line.strip() for line in changed_lines if line.strip()]
+          if meaningful and all(
+              line.startswith(('import ', '//', '/*', '*', '*/')) for line in meaningful
+          ):
+              fail('the patch changes only imports, comments or blank lines')
+
+          test_rel = clean_rel(fix.get('test_path'))
+          test_body = fix.get('test_content') or ''
+          test_edited = any(
+              re.search(r'\.(test|spec)\.[cm]?[jt]sx?$', rel) for rel, _, _ in spans
+          )
+          if test_rel and test_body and not (ROOT / test_rel).exists():
+              try:
+                  allowed = re.search(os.environ.get('TEST_GLOB') or r'(^|/)tests?/|(^|/)__tests__/', test_rel)
+              except re.error as error:
+                  fail(f'LAZY_FIX_TEST_GLOB is not a regular expression: {error}')
+              if not allowed:
+                  fail(f'the new test {test_rel} is outside the test glob and would never run')
+              path = ROOT / test_rel
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(test_body if test_body.endswith('\n') else test_body + '\n')
+              created.append(test_rel)
+              test_edited = True
+          if require_test and not test_edited:
+              fail('the fix has no test')
+
+          options = dict(cwd=WORK, shell=True, text=True, capture_output=True, timeout=1800,
+                         env=dict(os.environ))
+          setup = os.environ.get('SETUP_COMMAND', '').strip()
+          if setup:
+              done = subprocess.run(setup, **options)
+              if done.returncode != 0:
+                  fail('the setup command failed', (done.stdout + done.stderr)[-4000:])
+          tests = subprocess.run(os.environ['TEST_COMMAND'], **options)
+          if tests.returncode != 0:
+              fail('the tests fail on the patch', (tests.stdout + tests.stderr)[-4000:])
+
+          for rel in created:
+              subprocess.run(['git', '-C', str(ROOT), 'add', '-N', '--', rel], check=False)
+          diff = subprocess.run(['git', '-C', str(ROOT), 'diff', '--no-color'],
+                                capture_output=True, text=True).stdout
+          Path('/tmp/changed.txt').write_text('\n'.join(dict.fromkeys(applied + created)) + '\n')
+          Path('/tmp/fix.diff').write_text(diff)
+
+          title = f"fix: {finding.get('title', 'a review finding')}"[:72]
+          body = '\n'.join([
+              f"Closes #{os.environ['ISSUE_NUMBER']}",
+              '',
+              '## What the review found',
+              f"{finding.get('what', '')}",
+              f"{finding.get('problem', '')}".strip(),
+              '',
+              '## The fix',
+              fix.get('explanation', ''),
+              '',
+              '## Tests',
+              f"`{os.environ['TEST_COMMAND']}` passed on the patch.",
+              '',
+              f"<!-- agentsmarket-fix-issue:{os.environ['ISSUE_NUMBER']} -->",
+          ])
+          Path('/tmp/result.json').write_text(json.dumps({
+              'title': title,
+              'body': body,
+              'branch': f"agentsmarket/fix-{finding['id'][:12]}",
+              'diff': diff,
+              'files': sorted(set(applied + created)),
+          }))
+          emit('pr_ready', 'true')
+          emit('diff', diff)
+          print(f"::notice::the patch applies and the tests pass: {', '.join(sorted(set(applied + created)))}")
+          PY
+
+      - name: Try the fix
+        id: apply
+        if: steps.finding.outputs.skip != 'true' && steps.ceiling.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
+          TEST_COMMAND: ${{ env.TEST_COMMAND }}
+          SETUP_COMMAND: ${{ env.SETUP_COMMAND }}
+          TEST_GLOB: ${{ env.TEST_GLOB }}
+          WORKING_DIR: ${{ env.WORKING_DIR }}
+          REQUIRE_TEST: 'true'
+          MIN_CONFIDENCE: '0.5'
+        run: |
+          set -euo pipefail
+          for attempt in 1 2; do
+            echo "::group::Attempt $attempt"
+            if agentsmarket pipeline call lazy-fix --local \
+                 --file "${{ steps.install.outputs.path }}" \
+                 --no-color \
+                 --inputs "$(cat /tmp/lazy-fix-inputs.json)" > "$RUNNER_TEMP/fix-$attempt.out" 2> "$RUNNER_TEMP/fix-$attempt.err"; then
+              if RESULT_FILE="$RUNNER_TEMP/fix-$attempt.out" python3 "$RUNNER_TEMP/apply.py"; then
+                echo "::endgroup::"
+                exit 0
+              fi
+            else
+              echo "::warning::the fix pipeline failed: $(tail -2 "$RUNNER_TEMP/fix-$attempt.err")"
+            fi
+            echo "::endgroup::"
+          done
+          REASON=$(python3 -c "import json;print(json.load(open('/tmp/last-failure.json'))['reason'])" 2>/dev/null || echo 'no usable patch after two attempts')
+          {
+            echo 'pr_ready=false'
+            echo "reason=$REASON"
+          } >> "$GITHUB_OUTPUT"
+          echo "::notice::$REASON"
+
+      - name: Write the pull request text
+        id: meta
+        if: steps.apply.outputs.pr_ready == 'true'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          result = json.loads(Path('/tmp/result.json').read_text())
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              for name in ('title', 'body', 'branch'):
+                  f.write(f"{name}<<AGENTSMARKET_EOF\n{result[name]}\nAGENTSMARKET_EOF\n")
+          PY
+
+      - name: Push the branch
+        id: commit
+        if: steps.apply.outputs.pr_ready == 'true'
+        env:
+          BRANCH: ${{ steps.meta.outputs.branch }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add --pathspec-from-file=/tmp/changed.txt
+          git commit -q -m "$(python3 -c "import json;print(json.load(open('/tmp/result.json'))['title'])")"
+          # The branch is ours — named after the finding — so a re-run replaces
+          # it. --force-with-lease refuses to overwrite a branch that moved.
+          git push --force-with-lease origin "HEAD:$BRANCH"
+
+
+      - name: Explain why no pull request was opened
+        if: steps.finding.outputs.skip != 'true' && steps.ceiling.outputs.skip != 'true' && steps.apply.outputs.pr_ready != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
+          REASON: ${{ steps.apply.outputs.reason }}
+        run: |
+          set -euo pipefail
+          gh issue comment "$ISSUE" --repo "$REPO" --body "The loop tried to fix this finding and stopped:
+
+          > $REASON
+
+          Nothing was pushed. The run is at ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
+
+  review:
+    name: Review the fix
+    needs: fix
+    if: needs.fix.outputs.pr_ready == 'true'
+    # A pull request opened by GITHUB_TOKEN does not trigger `pull_request`,
+    # so the canonical review is called explicitly with the diff. Pin the
+    # reusable workflow with a commit SHA if you need the review not to move.
+    uses: agents-market/github-workflows/.github/workflows/ai-review.yml@latest
+    with:
+      code_diff: ${{ needs.fix.outputs.diff }}
+    secrets:
+      MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
+
+  publish:
+    name: Open the draft pull request
+    needs: [fix, review]
+    if: needs.fix.outputs.pr_ready == 'true' && needs.review.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
+          BRANCH: ${{ needs.fix.outputs.branch }}
+          TITLE: ${{ needs.fix.outputs.title }}
+          BODY: ${{ needs.fix.outputs.body }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          gh label create agentsmarket-fix --color 5319e7 --description "A fix opened by the lazy-review loop" 2>/dev/null || true
+          URL=$(gh pr create --repo "$REPO" --head "$BRANCH" --base "$BASE" \
+            --title "$TITLE" --body "$BODY" --draft --label agentsmarket-fix)
+          echo "Draft fix: $URL" >> "$GITHUB_STEP_SUMMARY"
+          gh issue comment "$ISSUE" --repo "$REPO" --body "A draft fix is open for review: $URL"
+
+  report-review-failure:
+    name: Report a failed review
+    needs: [fix, review]
+    if: needs.fix.outputs.pr_ready == 'true' && needs.review.result != 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tell the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
+          BRANCH: ${{ needs.fix.outputs.branch }}
+        run: |
+          set -euo pipefail
+          gh issue comment "$ISSUE" --repo "$REPO" --body "The patch applied and the tests passed, but the AI review did not. No pull request was opened. The run is at ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
+          # The branch is not attached to a pull request; remove it so a later
+          # run does not trip over a stale one.
+          git push origin --delete "$BRANCH" 2>/dev/null || true

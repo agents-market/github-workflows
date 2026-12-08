@@ -1,0 +1,32 @@
+name: lazy-fix mock test
+description: A review finding resolves to one analyzed patch in mock mode.
+pipeline: ./pipeline.yaml
+mock: true
+inputs:
+  finding:
+    id: "431420de3ae067aeb5fc636c6f2cb34edfacb360f58db1692d60b0fa4fb69bdf"
+    severity: should_fix
+    category: risk
+    title: The SARIF default version is a stale literal
+    location: src/formatters/sarif.ts:176
+    path: src/formatters/sarif.ts
+    start_line: 176
+    end_line: 176
+    snippet: "const TOOL_VERSION_DEFAULT = '0.4.0';"
+    snippet_hash: "3a2fc06a294aaf4cc9cfabbca0e58e35ff1c6a7978dcdee8f162df12f45b80e6"
+    what: The SARIF formatter reports a fixed tool version.
+    problem: The output says 0.4.0 while the package is newer.
+    fix: Use the action version as the default.
+    if_skipped: Every SARIF consumer sees the wrong version.
+  source_files:
+    src/formatters/sarif.ts: "export const TOOL_VERSION_DEFAULT = '0.4.0';\nexport function format() { return TOOL_VERSION_DEFAULT; }\n"
+  repo_context: "TypeScript, vitest. Tests live in tests/**/*.test.ts."
+  require_test: true
+  max_files: 2
+assertions:
+  - type: exists
+    path: analyze_finding.analysis
+  - type: exists
+    path: propose_fix.analysis
+  - type: exists
+    path: propose_fix.fix

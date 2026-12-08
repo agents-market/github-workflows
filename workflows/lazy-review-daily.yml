@@ -1,0 +1,189 @@
+# Lazy Review — the audit half of the loop, on a schedule.
+#
+# Copy this file to `.github/workflows/lazy-review-daily.yml` in your
+# repository, set `MINIMAX_API_KEY` in Settings → Secrets, and the review runs
+# every night. It files one issue per new finding; the fix half is
+# `ai-issue-fix.yml`.
+#
+# What it costs: one review is two model calls' worth of tokens on the model
+# you choose. `lazy-review` changes no code; the journal of the previous run
+# is the baseline, and it is cached between runs.
+name: Lazy Review (daily)
+
+on:
+  schedule:
+    # 03:17 UTC, not 03:00: the top of the hour is when everybody's cron runs.
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: 'The commit and path to review, e.g. "HEAD ." or "HEAD packages/api".'
+        required: false
+        type: string
+        default: 'HEAD .'
+      min_severity:
+        description: 'The floor: must_fix, should_fix or nice_to_have.'
+        required: false
+        type: choice
+        options: [must_fix, should_fix, nice_to_have]
+        default: should_fix
+      dry_run:
+        description: 'Plan the issues and touch nothing. Off on the schedule.'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  # One review at a time per repository. A review that overlaps its own
+  # baseline compares against a journal the other run is writing.
+  group: lazy-review
+  cancel-in-progress: false
+
+env:
+  # Pin the CLI: the review reads the code and files issues with it, and a
+  # release that changes either should arrive on purpose, not overnight.
+  AGENTSMARKET_CLI_VERSION: 'latest'
+  # Empty installs the current `lazy-review`; a version pins it.
+  LAZY_REVIEW_VERSION: ''
+  ADAPTER: opencode@1.1.0
+  MODEL: minimax/MiniMax-M3
+  # The adapter needs the agent CLI on PATH. The version is the one the
+  # adapter was written against.
+  OPENCODE_VERSION: '2.4.3'
+
+jobs:
+  review:
+    name: Review
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install OpenCode
+        run: |
+          set -euo pipefail
+          curl -fsSL https://opencode.ai/install | bash -s -- --version "$OPENCODE_VERSION" --no-modify-path
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+
+      - name: Install the agentsmarket CLI
+        run: npm install -g "@agentsmarket/cli@${AGENTSMARKET_CLI_VERSION}"
+
+      # The marketplace needs an identity to download from, and a runner has
+      # none. `init` mints a throwaway key; it holds no money.
+      - name: Mint a throwaway agent identity
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.config/agentsmarket
+          chmod 700 ~/.config/agentsmarket
+          agentsmarket init
+          chmod 600 ~/.config/agentsmarket/agent.key
+
+      - name: Install the review pipeline
+        id: install
+        run: |
+          set -euo pipefail
+          agentsmarket pipeline install "lazy-review${LAZY_REVIEW_VERSION:+@$LAZY_REVIEW_VERSION}"
+          RESOLVED=$(python3 -c "
+          import json
+          lock = json.load(open('.agentsmarket/pipelines/pipeline.lock.yaml'))
+          print(next(p['version'] for p in lock['pipelines'] if p['slug'] == 'lazy-review'))
+          ")
+          echo "path=.agentsmarket/pipelines/lazy-review@$RESOLVED/pipeline.yaml" >> "$GITHUB_OUTPUT"
+          agentsmarket pipeline info "lazy-review@$RESOLVED" | head -8
+
+      # The journal is the baseline of the next run. Restore the newest one
+      # and save this run's only on success: a failed run must not move the
+      # baseline past findings it never filed.
+      - name: Restore the audit journal
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/agentsmarket-journal
+          key: lazy-review-journal-${{ github.repository_id }}-${{ github.run_id }}
+          restore-keys: |
+            lazy-review-journal-${{ github.repository_id }}-
+
+      - name: Run the review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
+          AGENTSMARKET_AUDIT_JOURNAL_DIR: ${{ runner.temp }}/agentsmarket-journal
+          SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || 'HEAD .' }}
+          MIN_SEVERITY: ${{ github.event_name == 'workflow_dispatch' && inputs.min_severity || 'should_fix' }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+        run: |
+          set -euo pipefail
+          INPUTS=$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              'scope': os.environ['SCOPE'],
+              'adapter': os.environ['ADAPTER'],
+              'model': os.environ['MODEL'],
+              'min_severity': os.environ['MIN_SEVERITY'],
+              'max_findings': 20,
+              'dry_run': os.environ['DRY_RUN'] == 'true',
+              'repo': os.environ['GITHUB_REPOSITORY'],
+              'run_url': f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+          }))
+          PY
+          )
+          agentsmarket pipeline call lazy-review --local \
+            --file "${{ steps.install.outputs.path }}" \
+            --no-color \
+            --inputs "$INPUTS" | tee "$RUNNER_TEMP/review.out"
+
+      - name: Summarize
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, re, pathlib
+          path = pathlib.Path(__import__('os').environ['RUNNER_TEMP']) / 'review.out'
+          if not path.exists():
+              print('No review output.')
+              raise SystemExit
+          text = re.sub(r'\x1b\[[0-9;]*m', '', path.read_text(errors='replace'))
+          dec = json.JSONDecoder()
+          last = None
+          i = 0
+          while True:
+              j = text.find('{', i)
+              if j < 0:
+                  break
+              try:
+                  obj, i = dec.raw_decode(text, j)
+              except Exception:
+                  i = j + 1
+                  continue
+              if isinstance(obj, dict) and ('actions' in obj or 'diff' in obj):
+                  last = obj
+          if last is None:
+              print('No stage output to summarize.')
+              raise SystemExit
+          counts = last.get('counts') or {}
+          print('### Lazy review')
+          print(f"- dry run: **{last.get('dry_run')}**")
+          print(f"- issues: {counts}")
+          actions = last.get('actions') or []
+          for a in actions[:20]:
+              print(f"  - {a.get('action')}: {a.get('title') or a.get('issue')}")
+          skipped = last.get('skipped') or []
+          for s in skipped[:10]:
+              print(f"  - skipped: {s.get('reason')}")
+          PY
+
+      - name: Save the audit journal
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/agentsmarket-journal
+          key: lazy-review-journal-${{ github.repository_id }}-${{ github.run_id }}
