@@ -49,9 +49,9 @@ concurrency:
 env:
   # Pin the CLI: the review reads the code and files issues with it, and a
   # release that changes either should arrive on purpose, not overnight.
-  AGENTSMARKET_CLI_VERSION: 'latest'
+  AGENTSMARKET_CLI_VERSION: '0.33.0'
   # Empty installs the current `lazy-review`; a version pins it.
-  LAZY_REVIEW_VERSION: ''
+  LAZY_REVIEW_VERSION: '1.6.0'
   ADAPTER: opencode@1.1.0
   MODEL: minimax/MiniMax-M3
   # The adapter needs the agent CLI on PATH. The version is the one the
@@ -227,7 +227,7 @@ jobs:
       # dispatching `ai-issue-fix.yml` with the issue number; the next review
       # leaves the issue alone, so this step is only for the new ones.
       - name: Start the fix for every new issue
-        if: success() && inputs.dry_run != 'true'
+        if: success() && (github.event_name != 'workflow_dispatch' || !inputs.dry_run)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}

@@ -56,7 +56,7 @@ concurrency:
 
 env:
   AGENTSMARKET_CLI_VERSION: ${{ vars.AGENTSMARKET_CLI_VERSION || 'latest' }}
-  LAZY_FIX_VERSION: ''
+  LAZY_FIX_VERSION: '0.1.0'
   PROVIDER: ${{ vars.LAZY_FIX_PROVIDER || 'minimax' }}
   MODEL: ${{ vars.LAZY_FIX_MODEL || 'MiniMax-M3' }}
   TEST_COMMAND: ${{ vars.LAZY_FIX_TEST_COMMAND }}
@@ -179,10 +179,14 @@ jobs:
             echo "::error::Set the repository variable LAZY_FIX_TEST_COMMAND — a fix with no test gate is not opened."
             exit 1
           fi
-          OPEN=$(gh pr list --repo "$REPO" --state open --json number,labels \
-            --jq '[.[] | select(any(.labels[]; .name == "agentsmarket-fix"))] | length')
+          # A fix pull request is one this workflow opened, and its body says
+          # so: `gh label create` needs a permission the loop does not have,
+          # and a label that is not there fails the pull request after the
+          # patch and the review have already passed.
+          OPEN=$(gh pr list --repo "$REPO" --state open --json number,body \
+            --jq '[.[] | select(.body | contains("<!-- agentsmarket-fix-issue:"))] | length')
           DUPLICATE=$(gh pr list --repo "$REPO" --state open --json number,body \
-            --jq --arg n "$ISSUE" '[.[] | select(.body | contains("Closes #" + $n))] | length')
+            --jq "[.[] | select(.body | contains(\"Closes #$ISSUE\"))] | length")
           echo "open fix PRs: $OPEN (ceiling $MAX); existing fix for #$ISSUE: $DUPLICATE"
           if [ "$DUPLICATE" -gt 0 ]; then
             echo "::notice::A fix for this issue is already open."
@@ -553,7 +557,9 @@ jobs:
           git add --pathspec-from-file=/tmp/changed.txt
           git commit -q -m "$(python3 -c "import json;print(json.load(open('/tmp/result.json'))['title'])")"
           # The branch is ours — named after the finding — so a re-run replaces
-          # it. --force-with-lease refuses to overwrite a branch that moved.
+          # it. The fetch gives the lease the remote state to compare against;
+          # without it the lease is satisfied by a branch that moved.
+          git fetch -q origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" || true
           git push --force-with-lease origin "HEAD:$BRANCH"
 
 
@@ -602,9 +608,8 @@ jobs:
           BASE: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          gh label create agentsmarket-fix --color 5319e7 --description "A fix opened by the lazy-review loop" 2>/dev/null || true
           URL=$(gh pr create --repo "$REPO" --head "$BRANCH" --base "$BASE" \
-            --title "$TITLE" --body "$BODY" --draft --label agentsmarket-fix)
+            --title "$TITLE" --body "$BODY" --draft)
           echo "Draft fix: $URL" >> "$GITHUB_STEP_SUMMARY"
           gh issue comment "$ISSUE" --repo "$REPO" --body "A draft fix is open for review: $URL"
 
