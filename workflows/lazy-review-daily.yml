@@ -36,6 +36,9 @@ on:
 permissions:
   contents: read
   issues: write
+  # The fix is dispatched by name: a workflow run caused by GITHUB_TOKEN does
+  # not start another workflow, the `issues: opened` event included.
+  actions: write
 
 concurrency:
   # One review at a time per repository. A review that overlaps its own
@@ -180,6 +183,49 @@ jobs:
           for s in skipped[:10]:
               print(f"  - skipped: {s.get('reason')}")
           PY
+
+      # The issue is filed by GITHUB_TOKEN, and a run caused by GITHUB_TOKEN
+      # starts no other workflow — `issues: opened` included. The fix half is
+      # dispatched by name instead. A finding that failed its fix is retried by
+      # dispatching `ai-issue-fix.yml` with the issue number; the next review
+      # leaves the issue alone, so this step is only for the new ones.
+      - name: Start the fix for every new issue
+        if: success() && inputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > "$RUNNER_TEMP/new-issues.txt"
+          import json, os, re
+
+          text = (open(os.path.join(os.environ['RUNNER_TEMP'], 'review.out'), errors='replace')
+                  .read() if os.path.exists(os.path.join(os.environ['RUNNER_TEMP'], 'review.out')) else '')
+          text = re.sub(r'\x1b\[[0-9;]*m', '', text)
+          dec = json.JSONDecoder()
+          last, i = None, 0
+          while True:
+              j = text.find('{', i)
+              if j < 0:
+                  break
+              try:
+                  obj, i = dec.raw_decode(text, j)
+              except Exception:
+                  i = j + 1
+                  continue
+              if isinstance(obj, dict) and 'actions' in obj:
+                  last = obj
+          for action in (last or {}).get('actions') or []:
+              url = action.get('issue') or ''
+              match = re.search(r'/issues/(\d+)$', url)
+              if action.get('action') == 'create' and match:
+                  print(match.group(1))
+          PY
+          while read -r number; do
+            [ -n "$number" ] || continue
+            echo "dispatching the fix for #$number"
+            gh workflow run ai-issue-fix.yml --repo "$REPO" -f "issue_number=$number"
+          done < "$RUNNER_TEMP/new-issues.txt"
 
       - name: Save the audit journal
         if: success()
