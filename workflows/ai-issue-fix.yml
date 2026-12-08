@@ -214,6 +214,7 @@ jobs:
           WORKING_DIR: ${{ env.WORKING_DIR }}
           REPO_CONTEXT: ${{ env.REPO_CONTEXT }}
           TEST_COMMAND: ${{ env.TEST_COMMAND }}
+          REQUIRE_TEST: ${{ env.REQUIRE_TEST }}
           PROVIDER: ${{ env.PROVIDER }}
           MODEL: ${{ env.MODEL }}
         run: |
@@ -281,6 +282,48 @@ jobs:
               if test_rel not in files:
                   files[test_rel] = read(path, 120_000)
 
+          # The evidence is sometimes in a file the finding only names. A
+          # finding about a default in action.yml cannot be judged from
+          # inputs.ts alone, and a fixer that says "not real" because it was
+          # not shown the file is worse than one that asks for it.
+          text = ' '.join(str(finding.get(key) or '') for key in
+                          ('title', 'what', 'problem', 'fix', 'if_skipped'))
+          def resolve_candidate(candidate):
+              # A bare `action.yml` is written from the package it belongs to,
+              # not from the repository root.
+              paths = [root / candidate]
+              if '/' not in candidate:
+                  for parent in [source.parent, *source.parent.parents]:
+                      paths.append(parent / candidate)
+                      if parent == root:
+                          break
+              for path in paths:
+                  resolved = path.resolve()
+                  if root in resolved.parents and resolved.is_file():
+                      return resolved
+              return None
+
+          related = []
+          for match in re.finditer(r'[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|json|ya?ml|md|toml|ini)', text):
+              candidate = match.group(0).strip('.,;:()')
+              if candidate.startswith('/') or '..' in Path(candidate).parts:
+                  continue
+              if re.search(r'(^|/)\.env|(^|/)[^/]*\.(pem|key|p12)$', candidate):
+                  continue
+              path = resolve_candidate(candidate)
+              if path is None:
+                  continue
+              candidate_rel = path.relative_to(root).as_posix()
+              if candidate_rel in files or candidate_rel in related:
+                  continue
+              if path.stat().st_size > 120_000:
+                  continue
+              related.append(candidate_rel)
+              if len(related) == 3:
+                  break
+          for candidate_rel in related:
+              files[candidate_rel] = read(root / candidate_rel, 120_000)
+
           context = os.environ.get('REPO_CONTEXT', '').strip()
           context = (context + '\n' if context else '') + (
               'Tests live under tests/ or match *.test.* / *.spec.*; a test placed anywhere else '
@@ -292,7 +335,7 @@ jobs:
               'finding': finding,
               'source_files': files,
               'repo_context': context[:4000],
-              'require_test': True,
+              'require_test': (os.environ.get('REQUIRE_TEST') or 'true') == 'true',
               'max_files': 2,
           }
           Path('/tmp/lazy-fix-inputs.json').write_text(json.dumps(inputs))
