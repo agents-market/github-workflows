@@ -80,33 +80,40 @@ jobs:
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
 
       # A runner has no OpenCode config, and the model this workflow asks for
-      # is not in OpenCode's catalog: without the provider block the adapter
-      # dies with `Model unavailable: minimax/MiniMax-M3`. The block is the
-      # same model the adapter defaults to; another model needs its own.
+      # is not in OpenCode's catalog: the block below is what makes
+      # `--model minimax/MiniMax-M3` resolve. The key goes into the file
+      # because the runtime runs the agent CLI with no secrets in its
+      # environment — the CLI carries its own authorization.
       - name: Configure the model
+        env:
+          MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
         run: |
           set -euo pipefail
-          mkdir -p ~/.config/opencode
-          cat > ~/.config/opencode/opencode.json <<'JSON'
-          {
-            "$schema": "https://opencode.ai/config.json",
-            "provider": {
-              "minimax": {
-                "npm": "@ai-sdk/anthropic",
-                "options": {
-                  "baseURL": "https://api.minimax.io/anthropic/v1",
-                  "apiKey": "{env:MINIMAX_API_KEY}"
-                },
-                "models": {
-                  "MiniMax-M3": {
-                    "name": "MiniMax-M3",
-                    "limit": { "context": 1000000, "input": 276000, "output": 64000 }
-                  }
-                }
-              }
-            }
-          }
-          JSON
+          python3 - <<'PY'
+          import json, os, pathlib
+
+          path = pathlib.Path.home() / '.config/opencode/opencode.json'
+          path.parent.mkdir(parents=True, exist_ok=True)
+          path.write_text(json.dumps({
+              '$schema': 'https://opencode.ai/config.json',
+              'provider': {
+                  'minimax': {
+                      'npm': '@ai-sdk/anthropic',
+                      'options': {
+                          'baseURL': 'https://api.minimax.io/anthropic/v1',
+                          'apiKey': os.environ['MINIMAX_API_KEY'],
+                      },
+                      'models': {
+                          'MiniMax-M3': {
+                              'name': 'MiniMax-M3',
+                              'limit': {'context': 1_000_000, 'input': 276_000, 'output': 64_000},
+                          },
+                      },
+                  },
+              },
+          }, indent=2))
+          path.chmod(0o600)
+          PY
 
       - name: Install the agentsmarket CLI
         run: npm install -g "@agentsmarket/cli@${AGENTSMARKET_CLI_VERSION}"
