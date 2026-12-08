@@ -75,8 +75,38 @@ jobs:
       - name: Install OpenCode
         run: |
           set -euo pipefail
-          curl -fsSL https://opencode.ai/install | bash -s -- --version "$OPENCODE_VERSION" --no-modify-path
+          # OpenCode 2 has its own installer; the v1 one refuses a 2.x version.
+          curl -fsSL https://opencode.ai/v2/install | bash -s -- --version "$OPENCODE_VERSION" --no-modify-path
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+
+      # A runner has no OpenCode config, and the model this workflow asks for
+      # is not in OpenCode's catalog: without the provider block the adapter
+      # dies with `Model unavailable: minimax/MiniMax-M3`. The block is the
+      # same model the adapter defaults to; another model needs its own.
+      - name: Configure the model
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.config/opencode
+          cat > ~/.config/opencode/opencode.json <<'JSON'
+          {
+            "$schema": "https://opencode.ai/config.json",
+            "provider": {
+              "minimax": {
+                "npm": "@ai-sdk/anthropic",
+                "options": {
+                  "baseURL": "https://api.minimax.io/anthropic/v1",
+                  "apiKey": "{env:MINIMAX_API_KEY}"
+                },
+                "models": {
+                  "MiniMax-M3": {
+                    "name": "MiniMax-M3",
+                    "limit": { "context": 1000000, "input": 276000, "output": 64000 }
+                  }
+                }
+              }
+            }
+          }
+          JSON
 
       - name: Install the agentsmarket CLI
         run: npm install -g "@agentsmarket/cli@${AGENTSMARKET_CLI_VERSION}"
