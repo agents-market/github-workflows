@@ -235,21 +235,25 @@ jobs:
 
       # The issue is filed by GITHUB_TOKEN, and a run caused by GITHUB_TOKEN
       # starts no other workflow — `issues: opened` included. The fix half is
-      # dispatched by name instead. A finding that failed its fix is retried by
-      # dispatching `ai-issue-fix.yml` with the issue number; the next review
-      # leaves the issue alone, so this step is only for the new ones.
-      - name: Start the fix for every new issue
+      # dispatched by name instead. Every issue still open is dispatched again
+      # on the next run — a fix whose tests failed is retried, and a fix whose
+      # pull request is open is skipped by the fix workflow without a model
+      # call. The dispatch stops at the headroom under the fix-pr ceiling: the
+      # ceiling is checked by the fix workflow too, but every run that starts
+      # before the first pull request exists would pass that check.
+      - name: Start the fix for the open issues
         if: success() && (github.event_name != 'workflow_dispatch' || !inputs.dry_run)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          MAX_OPEN_PRS: ${{ vars.LAZY_FIX_MAX_OPEN_PRS || '3' }}
         run: |
           set -euo pipefail
           python3 - <<'PY' > "$RUNNER_TEMP/new-issues.txt"
-          import json, os, re
+          import json, os, re, subprocess, sys
 
-          text = (open(os.path.join(os.environ['RUNNER_TEMP'], 'review.out'), errors='replace')
-                  .read() if os.path.exists(os.path.join(os.environ['RUNNER_TEMP'], 'review.out')) else '')
+          path = os.path.join(os.environ['RUNNER_TEMP'], 'review.out')
+          text = open(path, errors='replace').read() if os.path.exists(path) else ''
           text = re.sub(r'\x1b\[[0-9;]*m', '', text)
           dec = json.JSONDecoder()
           last, i = None, 0
@@ -264,11 +268,26 @@ jobs:
                   continue
               if isinstance(obj, dict) and 'actions' in obj:
                   last = obj
+          candidates = []
           for action in (last or {}).get('actions') or []:
               url = action.get('issue') or ''
               match = re.search(r'/issues/(\d+)$', url)
-              if action.get('action') == 'create' and match:
-                  print(match.group(1))
+              if action.get('action') in ('create', 'update') and match:
+                  candidates.append(match.group(1))
+          ceiling = int(os.environ.get('MAX_OPEN_PRS') or 0)
+          if ceiling > 0:
+              out = subprocess.check_output([
+                  'gh', 'pr', 'list', '--repo', os.environ['REPO'], '--state', 'open',
+                  '--json', 'body', '--jq',
+                  '[.[] | select(.body | contains("<!-- agentsmarket-fix-issue:"))] | length',
+              ], text=True).strip()
+              headroom = max(0, ceiling - int(out or 0))
+              if len(candidates) > headroom:
+                  print(f'::notice::{len(candidates)} findings to fix, {headroom} under the ceiling of {ceiling}',
+                        file=sys.stderr)
+              candidates = candidates[:headroom]
+          for number in candidates:
+              print(number)
           PY
           while read -r number; do
             [ -n "$number" ] || continue
