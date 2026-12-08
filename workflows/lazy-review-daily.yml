@@ -39,6 +39,8 @@ permissions:
   # The fix is dispatched by name: a workflow run caused by GITHUB_TOKEN does
   # not start another workflow, the `issues: opened` event included.
   actions: write
+  # The dispatch counts the open fix pull requests to stay under the ceiling.
+  pull-requests: read
 
 concurrency:
   # One review at a time per repository. A review that overlaps its own
