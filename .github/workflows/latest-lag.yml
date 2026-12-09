@@ -1,0 +1,104 @@
+# Notices when `latest` has stopped tracking `main`.
+#
+# `tag-latest.yml` moves the tag only after the consumer smoke test passes, so a
+# red smoke test means the tag stands still — and a workflow that never runs is
+# green everywhere anyone looks. In December 2026 that combination went unseen
+# for three days: the smoke test was red, `tag-latest.yml` skipped every run,
+# `latest` stayed 35 commits behind, and every example that writes `@latest`
+# kept handing adopters the stale review workflow.
+#
+# So this runs on a clock rather than on an event, and it depends on neither of
+# those workflows succeeding. It keeps exactly one issue open — the title is the
+# marker, so a later run updates it instead of opening another — while `main` is
+# more than LAG_THRESHOLD commits ahead of `latest`, and closes it when the tag
+# catches up. The workflow stays green when it finds a lag: the issue is the
+# alarm, and a red scheduled run would be a second, noisier one.
+name: Latest lag guard
+
+on:
+  schedule:
+    # Every six hours, off the hour: GitHub delays cron runs queued at :00.
+    - cron: '17 */6 * * *'
+  # A guard that cannot be run on demand is a guard nobody can test.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+# Two runs at once would each find no open issue and open one. The schedule
+# never overlaps with itself, but a manual run can.
+concurrency:
+  group: latest-lag
+  cancel-in-progress: false
+
+env:
+  # Two or three commits are a smoke test still in flight. More than that is the
+  # tag workflow not keeping up.
+  LAG_THRESHOLD: '3'
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # The answer is in the commit graph: a shallow clone has neither the
+          # tag nor the history to count `latest..main` from.
+          fetch-depth: 0
+
+      # A check nothing runs stops being true, and no other workflow runs this
+      # one. It needs no network — it builds throwaway repositories — so the
+      # guard verifies its own measurement before trusting it.
+      - name: The measurement is checked before it is trusted
+        run: python3 scripts/check-latest-lag.py
+
+      - name: Read the refs the remote actually has
+        run: |
+          set -euo pipefail
+          # `latest` is moved with `git tag -f`, so a cached tag would make this
+          # report the previous revision; --force is what updates it.
+          git fetch -q --tags --force origin
+          git fetch -q origin +main:refs/remotes/origin/main
+
+      - name: Measure the gap
+        id: lag
+        env:
+          REPORT_DIR: ${{ runner.temp }}/latest-lag
+        run: |
+          set -euo pipefail
+          if python3 scripts/latest-lag.py --check --threshold "$LAG_THRESHOLD"; then
+            lagging=false
+          else
+            lagging=true
+          fi
+          # The report is written every run, so the issue step does not repeat
+          # the title and body the script owns.
+          python3 scripts/latest-lag.py --report "$REPORT_DIR" --threshold "$LAG_THRESHOLD"
+          echo "lagging=$lagging" >> "$GITHUB_OUTPUT"
+
+      - name: Keep exactly one issue open while the gap lasts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LAGGING: ${{ steps.lag.outputs.lagging }}
+          REPORT_DIR: ${{ runner.temp }}/latest-lag
+        run: |
+          set -euo pipefail
+          TITLE=$(cat "$REPORT_DIR/title.txt")
+          # Match on the exact title and on open issues only: that is what makes
+          # a second run update the first one instead of opening another.
+          NUMBER=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+            --json number,title \
+            | python3 -c 'import json, sys; print(next((str(i["number"]) for i in json.load(sys.stdin) if i["title"] == sys.argv[1]), ""))' "$TITLE")
+          if [ "$LAGGING" = "true" ]; then
+            if [ -n "$NUMBER" ]; then
+              gh issue edit "$NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$REPORT_DIR/body.md"
+              echo "::notice::updated issue #$NUMBER"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body-file "$REPORT_DIR/body.md"
+            fi
+          elif [ -n "$NUMBER" ]; then
+            gh issue close "$NUMBER" --repo "$GITHUB_REPOSITORY" \
+              --comment '`latest` is level with `main` again; the guard has nothing to report.'
+          fi
