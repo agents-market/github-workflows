@@ -107,6 +107,8 @@ def run(script, env: dict[str, str]) -> tuple[int, str, dict[str, str]]:
             command, source = [sys.executable, '-'], script
         done = subprocess.run(
             command, input=source, env=environment, capture_output=True, text=True,
+            # A script that hangs must not hang the check.
+            timeout=60,
         )
         written = {}
         for line in output.read_text().splitlines():
@@ -334,7 +336,7 @@ def main() -> int:
             environment['RUNNER_TEMP'] = directory
             done = subprocess.run(
                 [sys.executable, '-'], input=write, env=environment,
-                capture_output=True, text=True, cwd=directory,
+                capture_output=True, text=True, cwd=directory, timeout=60,
             )
             path = Path(directory) / f"verdict-{env.get('SLUG', '')}.json"
             body = json.loads(path.read_text()) if path.is_file() else None
