@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""The review half of the loop, as a script instead of a workflow.
+
+    python3 scripts/loop-review.py <subcommand>
+
+`workflows/lazy-review-daily.yml` is the reference the adopters paste, and it
+has to stay short enough to read: the rule in CONTRIBUTING.md is 250 lines. The
+logic that does not fit — configuring the model, running the review, reading
+the answer back out of its output, dispatching the fix for the issues it filed
+— lives here, and the workflow calls one subcommand per step.
+
+The code moved; it did not change. Every subcommand takes the same environment
+variables the workflow step it replaces took, writes the same files
+(`$RUNNER_TEMP/review.out`, `$RUNNER_TEMP/new-issues.txt`), and prints the same
+notices. `scripts/check-loop-review.py` checks that, without a network and
+without a token.
+
+The gate is not here: `scripts/loop-gate.py` decides whether a patch may become
+a pull request, and it is the fix half that fetches it.
+
+Source of truth: this file. The workflow fetches it at `LOOP_GATE_REF` rather
+than carry a copy.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+# The output of the review pipeline. The workflow's summarize and dispatch
+# steps both read it.
+REVIEW_FILE = Path(os.environ.get('REVIEW_FILE')
+                   or (Path(os.environ.get('RUNNER_TEMP', '/tmp')) / 'review.out'))
+NEW_ISSUES_FILE = Path(os.environ.get('NEW_ISSUES_FILE')
+                       or (Path(os.environ.get('RUNNER_TEMP', '/tmp')) / 'new-issues.txt'))
+
+ANSI = re.compile(r'\x1b\[[0-9;]*m')
+ISSUE_URL = re.compile(r'/issues/(\d+)$')
+
+
+# --------------------------------------------------------------- the answer
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI.sub('', text)
+
+
+def last_answer(text: str, want: tuple[str, ...] = ('actions',)) -> dict | None:
+    """The last JSON object in the pipeline's output that carries one of `want`.
+
+    The pipeline prints its progress and then its answer, and the answer is
+    the last JSON object in the stream — not the first, and not the last
+    object of any shape.
+    """
+    clean = strip_ansi(text)
+    decoder, found, i = json.JSONDecoder(), None, 0
+    while True:
+        j = clean.find('{', i)
+        if j < 0:
+            return found
+        try:
+            obj, i = decoder.raw_decode(clean, j)
+        except Exception:
+            i = j + 1
+            continue
+        if isinstance(obj, dict) and any(key in obj for key in want):
+            found = obj
+
+
+def candidates_from(answer: dict | None) -> list[str]:
+    """The issue numbers the review filed or updated."""
+    numbers: list[str] = []
+    for action in (answer or {}).get('actions') or []:
+        url = action.get('issue') or ''
+        match = ISSUE_URL.search(url)
+        if action.get('action') in ('create', 'update') and match:
+            numbers.append(match.group(1))
+    return numbers
+
+
+def headroom(ceiling: int, open_prs: int) -> int:
+    """How many more fixes may be dispatched under the ceiling."""
+    if ceiling <= 0:
+        return 0
+    return max(0, ceiling - open_prs)
+
+
+# ------------------------------------------------------------ model config
+
+
+def model_config(model: str, keys: dict, path: Path) -> dict:
+    """The OpenCode config that makes `--model provider/model` resolve.
+
+    A runner has no OpenCode config, and the model this workflow asks for is
+    not in OpenCode's catalog: this is what makes it resolve. It goes beside
+    the worktree the audit runs in, not into the operator's HOME, and the agent
+    finds it by walking up from its cwd.
+    """
+    if '/' not in model:
+        error(f'LAZY_REVIEW_MODEL must be <provider>/<model>, got {model!r}')
+        raise SystemExit(1)
+    provider_name = model.split('/', 1)[0]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    config = json.loads(path.read_text()) if path.exists() else {}
+    config.setdefault('$schema', 'https://opencode.ai/config.json')
+    providers = config.setdefault('provider', {})
+
+    if provider_name == 'minimax':
+        key = keys.get('MINIMAX_API_KEY', '')
+        if not key:
+            error('LAZY_REVIEW_MODEL asks for minimax; set the MINIMAX_API_KEY secret')
+            raise SystemExit(1)
+        provider = providers.setdefault('minimax', {})
+        provider['npm'] = '@ai-sdk/anthropic'
+        options = provider.setdefault('options', {})
+        options['baseURL'] = 'https://api.minimax.io/anthropic/v1'
+        options['apiKey'] = key
+        provider.setdefault('models', {}).setdefault('MiniMax-M3', {
+            'name': 'MiniMax-M3',
+            'limit': {'context': 1_000_000, 'input': 276_000, 'output': 64_000},
+        })
+    elif provider_name == 'openrouter':
+        key = keys.get('OPENROUTER_API_KEY', '')
+        if not key:
+            error('LAZY_REVIEW_MODEL asks for openrouter; set the OPENROUTER_API_KEY secret')
+            raise SystemExit(1)
+        provider = providers.setdefault('openrouter', {})
+        provider['npm'] = '@openrouter/ai-sdk-provider'
+        provider.setdefault('options', {})['apiKey'] = key
+        # OpenCode refuses a model its catalog does not know. The whole id
+        # after the provider is an OpenRouter model id, and the map below is
+        # what makes it resolvable.
+        model_name = model.split('/', 1)[1]
+        provider.setdefault('models', {}).setdefault(model_name, {'name': model_name})
+    else:
+        error(f'LAZY_REVIEW_MODEL names provider {provider_name!r}; this workflow '
+              'configures minimax and openrouter')
+        raise SystemExit(1)
+
+    path.write_text(json.dumps(config, indent=2))
+    print(f'model: {model} (provider {provider_name})')
+    return config
+
+
+def error(text: str) -> None:
+    print(f'::error::{text}')
+
+
+def model_config_step() -> int:
+    """Write the OpenCode config the audit runs against."""
+    path = Path(os.environ.get('TMPDIR', '/tmp')) / 'opencode.json'
+    model_config(os.environ['MODEL'], dict(os.environ), path)
+    return 0
+
+
+# -------------------------------------------------------------------- run
+
+
+def build_inputs(env: dict) -> dict:
+    """The `lazy-review` inputs."""
+    return {
+        'scope': env['SCOPE'] or env['DEFAULT_SCOPE'],
+        'adapter': env['ADAPTER'],
+        'model': env['MODEL'],
+        'min_severity': env['MIN_SEVERITY'] or env['DEFAULT_MIN_SEVERITY'],
+        'max_findings': 20,
+        'dry_run': env['DRY_RUN'] == 'true',
+        'repo': env['GITHUB_REPOSITORY'],
+        'run_url': (f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}"
+                    f"/actions/runs/{env['GITHUB_RUN_ID']}"),
+    }
+
+
+def run() -> int:
+    """Run the review pipeline, with one retry."""
+    env = dict(os.environ)
+    env.setdefault('DEFAULT_SCOPE', 'HEAD .')
+    env.setdefault('DEFAULT_MIN_SEVERITY', 'should_fix')
+    inputs = json.dumps(build_inputs(env))
+    pipeline_path = os.environ.get('PIPELINE_PATH', '')
+    for attempt in (1, 2):
+        done = subprocess.run([
+            'agentsmarket', 'pipeline', 'call', 'lazy-review', '--local',
+            '--file', pipeline_path,
+            '--no-color',
+            '--inputs', inputs,
+        ], capture_output=True, text=True)
+        # The output goes to the log and to the file the steps below read.
+        print(done.stdout, end='')
+        if done.stderr:
+            # The old step redirected only stdout through `tee`: the provider's
+            # error stayed in the log, and it is the only thing that explains
+            # a failed attempt.
+            print(done.stderr, end='', file=sys.stderr)
+        REVIEW_FILE.write_text(done.stdout)
+        if done.returncode == 0:
+            return 0
+        print(f'::warning::the review failed on attempt {attempt} '
+              '(the provider or the agent CLI, not the code)')
+        subprocess.run(['sleep', '30'], check=False)
+    return 1
+
+
+# --------------------------------------------------------------- summarize
+
+
+def summary_lines(answer: dict | None) -> list[str]:
+    """The step summary of one run."""
+    if answer is None:
+        return ['No stage output to summarize.']
+    counts = answer.get('counts') or {}
+    lines = ['### Lazy review', f"- dry run: **{answer.get('dry_run')}**",
+             f"- issues: {counts}"]
+    for action in (answer.get('actions') or [])[:20]:
+        lines.append(f"  - {action.get('action')}: {action.get('title') or action.get('issue')}")
+    for skipped in (answer.get('skipped') or [])[:10]:
+        lines.append(f"  - skipped: {skipped.get('reason')}")
+    return lines
+
+
+def summarize() -> int:
+    """Write the step summary of the run."""
+    if not REVIEW_FILE.exists():
+        write_summary(['No review output.'])
+        return 0
+    text = strip_ansi(REVIEW_FILE.read_text(errors='replace'))
+    answer = last_answer(text, want=('actions', 'diff'))
+    write_summary(summary_lines(answer))
+    return 0
+
+
+def write_summary(lines: list[str]) -> None:
+    """The step summary goes to the summary file, the way the workflow's
+    redirect did."""
+    path = os.environ.get('GITHUB_STEP_SUMMARY')
+    if not path:
+        for line in lines:
+            print(line)
+        return
+    with open(path, 'a') as f:
+        for line in lines:
+            f.write(line + '\n')
+
+
+# ---------------------------------------------------------------- dispatch
+
+
+def open_fix_prs(repo: str) -> int:
+    """How many open pull requests the fix half already opened."""
+    out = subprocess.check_output([
+        'gh', 'pr', 'list', '--repo', repo, '--state', 'open',
+        '--json', 'body', '--jq',
+        '[.[] | select(.body | contains("<!-- agentsmarket-fix-issue:"))] | length',
+    ], text=True).strip()
+    return int(out or 0)
+
+
+def dispatch() -> int:
+    """Dispatch the fix half for the issues the review filed."""
+    text = REVIEW_FILE.read_text(errors='replace') if REVIEW_FILE.exists() else ''
+    answer = last_answer(strip_ansi(text))
+    candidates = candidates_from(answer)
+    ceiling = int(os.environ.get('MAX_OPEN_PRS') or 0)
+    if ceiling > 0:
+        room = headroom(ceiling, open_fix_prs(os.environ['REPO']))
+        if len(candidates) > room:
+            print(f'::notice::{len(candidates)} findings to fix, {room} under the '
+                  f'ceiling of {ceiling}', file=sys.stderr)
+        candidates = candidates[:room]
+    NEW_ISSUES_FILE.write_text(''.join(f'{number}\n' for number in candidates))
+    repo = os.environ['REPO']
+    for number in candidates:
+        print(f'dispatching the fix for #{number}')
+        subprocess.run(['gh', 'workflow', 'run', 'ai-issue-fix.yml',
+                        '--repo', repo, '-f', f'issue_number={number}'], check=True)
+    return 0
+
+
+# ------------------------------------------------------------------- main
+
+COMMANDS = {
+    'model-config': model_config_step,
+    'run': run,
+    'summarize': summarize,
+    'dispatch': dispatch,
+}
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2 or argv[1] not in COMMANDS:
+        print(f'usage: {Path(argv[0]).name} <{" | ".join(COMMANDS)}>', file=sys.stderr)
+        return 2
+    return COMMANDS[argv[1]]() or 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv))
