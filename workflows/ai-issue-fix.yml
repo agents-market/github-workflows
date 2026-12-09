@@ -743,10 +743,20 @@ jobs:
           BASE: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          URL=$(gh pr create --repo "$REPO" --head "$BRANCH" --base "$BASE" \
-            --title "$TITLE" --body "$BODY" --draft)
-          echo "Draft fix: $URL" >> "$GITHUB_STEP_SUMMARY"
-          gh issue comment "$ISSUE" --repo "$REPO" --body "A draft fix is open for review: $URL"
+          EXISTING=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open \
+            --json url -q '.[0].url // empty')
+          if [ -n "$EXISTING" ]; then
+            # The fix job force-pushes the branch, so a re-run replaces the
+            # patch; the pull request that reviews it stays. Creating a second
+            # one fails on "a pull request already exists for <branch>".
+            gh pr edit "$EXISTING" --repo "$REPO" --title "$TITLE" --body "$BODY"
+            echo "Draft fix updated: $EXISTING" >> "$GITHUB_STEP_SUMMARY"
+          else
+            URL=$(gh pr create --repo "$REPO" --head "$BRANCH" --base "$BASE" \
+              --title "$TITLE" --body "$BODY" --draft)
+            echo "Draft fix: $URL" >> "$GITHUB_STEP_SUMMARY"
+            gh issue comment "$ISSUE" --repo "$REPO" --body "A draft fix is open for review: $URL"
+          fi
 
   report-review-failure:
     name: Report a failed review
@@ -763,7 +773,16 @@ jobs:
           BRANCH: ${{ needs.fix.outputs.branch }}
         run: |
           set -euo pipefail
-          gh issue comment "$ISSUE" --repo "$REPO" --body "The patch applied and the tests passed, but the AI review did not. No pull request was opened. The run is at ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
-          # The branch is not attached to a pull request; remove it so a later
-          # run does not trip over a stale one.
-          git push origin --delete "$BRANCH" 2>/dev/null || true
+          EXISTING=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open \
+            --json url -q '.[0].url // empty')
+          if [ -n "$EXISTING" ]; then
+            # The branch was force-pushed before the review ran, so the open
+            # pull request now shows this patch without a passing review. Say
+            # so; do not delete the branch under it.
+            gh issue comment "$ISSUE" --repo "$REPO" --body "The latest patch applied and its tests passed, but the AI review did not. The open draft pull request now carries that patch: $EXISTING"
+          else
+            gh issue comment "$ISSUE" --repo "$REPO" --body "The patch applied and the tests passed, but the AI review did not. No pull request was opened. The run is at ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
+            # The branch is not attached to a pull request; remove it so a
+            # later run does not trip over a stale one.
+            git push origin --delete "$BRANCH" 2>/dev/null || true
+          fi
