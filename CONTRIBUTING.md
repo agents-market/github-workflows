@@ -194,6 +194,19 @@ The tag moves by machinery, not by memory: `.github/workflows/tag-latest.yml`
 waits for the smoke test to pass and moves `latest` to the revision that
 passed. A promise has to be kept by something.
 
+It also has to be checked as well as kept. The tag workflow only runs when the
+smoke test passes, and a workflow that never runs is green everywhere anyone
+looks: in December 2026 the smoke test stayed red for three days,
+`tag-latest.yml` skipped every run, and `latest` fell 35 commits behind while
+every example kept serving the old revision. `.github/workflows/latest-lag.yml`
+now compares `latest` with `main` every six hours and keeps a single issue
+open — `release: latest is behind main` — while `main` is more than three
+commits ahead; later runs update that issue, and it is closed when the tag
+catches up. The measurement is `scripts/latest-lag.py` (`--check` exits 1 when
+there is something to report, `--report DIR` writes the issue body), and
+`scripts/check-latest-lag.py` checks it against throwaway repositories, one
+case per way the count can be wrong.
+
 For a check that must not move under you, pin the commit instead:
 
 ```bash
