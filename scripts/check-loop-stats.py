@@ -127,6 +127,18 @@ def main() -> int:
               and known['merged'] == 2,
               f'{known["cost"]} merged={known["merged"]}')
 
+    @case('--merged supplies the count the receipts do not carry')
+    def _() -> None:
+        summary = loop_stats.summarize([
+            {**receipt('pass', sha='a' * 64), 'cost': 0.5},
+            {**receipt('pass', sha='b' * 64), 'cost': 1.5},
+        ], merged=2)
+        check('--merged supplies the count the receipts do not carry',
+              summary['merged'] == 2, str(summary['merged']))
+        check('  cost per merged PR uses it',
+              summary['cost']['per_merged'] == 1.0,
+              str(summary['cost']))
+
     for name, fn in cases:
         try:
             fn()

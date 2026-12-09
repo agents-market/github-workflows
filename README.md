@@ -57,16 +57,22 @@ the numbers the loop exists to move:
 ```bash
 gh run download <run-id> -R agents-market/github-workflows \
   -n loop-receipt-<run-id>-<run-attempt> -D receipts/<run-id>
-python3 scripts/loop-stats.py --repo agents-market/github-workflows --receipts receipts/
+# The gate runs before a human sees the PR, so it cannot know what merged.
+# Count the merged fix PRs and pass the number in:
+MERGED=$(gh pr list -R agents-market/github-workflows --state merged \
+  --search "agentsmarket-fix-issue in:body" --json number --jq length)
+python3 scripts/loop-stats.py --repo agents-market/github-workflows \
+  --receipts receipts/ --merged "$MERGED"
 ```
 
 It counts findings → patches → gate pass → merged, the top refusal reasons,
 the share of `build`/`unknown` red classes, and the cost per merged PR — the
 last one only when a receipt carries real provider usage, and `unknown`
-otherwise. Nothing is scheduled: the numbers are as current as the last
-download. `--json` prints the same summary as one object, and
-[`scripts/check-loop-stats.py`](scripts/check-loop-stats.py) is what CI runs
-against the arithmetic.
+otherwise. `--merged` is the one fact the receipt cannot hold; without it the
+script says `unknown` rather than guessing. Nothing is scheduled: the numbers
+are as current as the last download. `--json` prints the same summary as one
+object, and [`scripts/check-loop-stats.py`](scripts/check-loop-stats.py) is
+what CI runs against the arithmetic.
 
 ## What's here
 

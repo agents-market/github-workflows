@@ -45,7 +45,7 @@ def cost_of(receipt: dict):
     return None
 
 
-def summarize(receipts: list[dict]) -> dict:
+def summarize(receipts: list[dict], merged: int | None = None) -> dict:
     """Count a list of receipt dicts. Pure: no files, no network.
 
     One receipt is one gate run and one finding attempt: a finding tried
@@ -62,8 +62,8 @@ def summarize(receipts: list[dict]) -> dict:
     refusals: Counter[str] = Counter()
     red: Counter[str] = Counter()
     costs: list[float] = []
-    merged = 0
-    merged_known = bool(receipts)
+    merged_count = merged if merged is not None else 0
+    merged_known = merged is not None or bool(receipts)
 
     for receipt in receipts:
         gate = receipt.get('gate') or {}
@@ -72,10 +72,14 @@ def summarize(receipts: list[dict]) -> dict:
         red_class = (gate.get('red') or {}).get('class')
         if red_class:
             red[str(red_class)] += 1
-        if 'merged' in receipt:
-            merged += 1 if receipt['merged'] else 0
-        else:
-            merged_known = False
+        # A receipt from the gate does not carry the merge: the gate runs
+        # before a human sees the PR. `--merged` is how the caller adds the
+        # one fact the receipts cannot know.
+        if merged is None:
+            if 'merged' in receipt:
+                merged_count += 1 if receipt['merged'] else 0
+            else:
+                merged_known = False
         cost = cost_of(receipt)
         if cost is not None:
             costs.append(cost)
@@ -90,7 +94,7 @@ def summarize(receipts: list[dict]) -> dict:
         'findings': len(receipts),
         'patches': sum(1 for r in receipts if (r.get('patch') or {}).get('sha256')),
         'gate': {'pass': passed, 'fail': failed},
-        'merged': merged if merged_known else None,
+        'merged': merged_count if merged_known else None,
         'refusals': [
             {'reason': reason, 'count': count}
             for reason, count in sorted(refusals.items(), key=lambda item: (-item[1], item[0]))
@@ -102,8 +106,8 @@ def summarize(receipts: list[dict]) -> dict:
         'cost': {
             'total': total_cost,
             'per_merged': (
-                total_cost / merged
-                if total_cost is not None and merged_known and merged
+                total_cost / merged_count
+                if total_cost is not None and merged_known and merged_count
                 else None
             ),
             'receipts_with_cost': len(costs),
@@ -199,6 +203,8 @@ def main(argv=None) -> int:
                         help='OWNER/REPO, printed in the header (default: $GITHUB_REPOSITORY)')
     parser.add_argument('--receipts', type=Path, required=True,
                         help='directory of loop-receipt JSON files, searched recursively')
+    parser.add_argument('--merged', type=int, default=None,
+                        help='merged PRs, for the funnel; the gate receipt runs before the merge')
     parser.add_argument('--json', action='store_true',
                         help='print the summary as one JSON object')
     args = parser.parse_args(argv)
@@ -207,7 +213,7 @@ def main(argv=None) -> int:
         print(f'error: not a directory: {args.receipts}', file=sys.stderr)
         return 2
 
-    summary = summarize(load(args.receipts))
+    summary = summarize(load(args.receipts), merged=args.merged)
     if args.json:
         print(json.dumps(summary, indent=2))
     else:
