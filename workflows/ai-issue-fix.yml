@@ -171,7 +171,8 @@ jobs:
                   'repo_context': text(doc.get('conventions')),
                   'autonomy': autonomy,
               }
-              print(f"policy: {path} — autonomy {autonomy or 'unset'}")
+              print(f"policy: {path} — autonomy {autonomy or 'unset'}; gate from "
+                    f"{'loop.yaml' if out['test_command'] else 'repository variables'}")
 
           # The merge rung: a dispatch input wins, then the policy, then the
           # variable that predates the file.

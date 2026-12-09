@@ -46,6 +46,8 @@ generated from that spec, and a `test.yaml` describing expected output.
 | [`documentation-generator`](pipelines/documentation-generator/) | source diff | 3 |
 | [`test-generator`](pipelines/test-generator/) | source diff | 3 |
 | [`error-autofix`](pipelines/error-autofix/) | production error + the files it points at | 2 |
+| [`lazy-fix`](pipelines/lazy-fix/) | one review finding + the files it points at | 2 |
+| [`lazy-init`](pipelines/lazy-init/) | a curated repository snapshot | 2 (one per mode) |
 
 Published versions live in the [marketplace](https://agentsmarket.world); the
 publish workflow bumps them and writes them back into `pipeline.yaml`.
@@ -59,7 +61,7 @@ execute are withdrawn from the catalogue. The seventh,
 error instead of a diff — it answers with the text to replace and the text to
 put there, and the caller writes the patch.
 
-**All seven share one shape** — `structured_json` at every hop, three stages
+**The original seven share one shape** — `structured_json` at every hop, three stages
 except the security audit, which reads its own first pass a second time to
 catch what that pass missed, and `error-autofix`, which has two. What differs
 is the input, not the design. Treat them as one pattern with seven front-ends
