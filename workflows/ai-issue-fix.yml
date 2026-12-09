@@ -4,8 +4,7 @@
 # `docs/loop-policy.md` of agents-market/github-workflows; the logic of every
 # step below is in `scripts/loop-fix.py` and `scripts/loop-gate.py`, fetched
 # at `LOOP_GATE_REF`.
-# The jobs are three trust levels: fix holds the key, verify runs the model's
-# test with no key or token, and publish pushes the patch.
+# The jobs are three trust levels: fix holds the key, verify runs the model's test with no key or token, and publish pushes the patch.
 name: AI Issue Fix
 
 on:
@@ -127,8 +126,6 @@ jobs:
       contents: read
       actions: read
     outputs:
-      # shortcut: the diff rides a job output, and GitHub caps one at 1 MB. The patch travels as an artifact instead; #90 moves the diff off this output, and it is not closed here.
-      diff: ${{ steps.gate.outputs.diff }}
       reason: ${{ steps.gate.outputs.reason }}
     steps:
       - uses: actions/checkout@v4
@@ -169,11 +166,14 @@ jobs:
     needs: verify
     if: needs.verify.result == 'success'
     # A pull request opened by GITHUB_TOKEN does not trigger `pull_request`, so the review is called explicitly. Pinned by SHA.
-    uses: agents-market/github-workflows/.github/workflows/ai-review.yml@9bee587b53a7c0801ff56bc070efbb004f8d3cfb
+    uses: agents-market/github-workflows/.github/workflows/ai-review.yml@cef697f3c05e1085f68bc1b44d7524764c633a73
     with:
-      code_diff: ${{ needs.verify.outputs.diff }}
+      provider: ${{ vars.LAZY_FIX_PROVIDER || 'minimax' }}
+      model: ${{ vars.LAZY_FIX_MODEL }}
+      diff_artifact: loop-verified-${{ github.run_id }}-${{ github.run_attempt }}
     secrets:
       MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
 
   publish:
     name: Open the draft pull request
