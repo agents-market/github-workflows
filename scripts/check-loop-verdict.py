@@ -34,6 +34,7 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 AI_REVIEW = ROOT / '.github' / 'workflows' / 'ai-review.yml'
 AI_ISSUE_FIX = ROOT / 'workflows' / 'ai-issue-fix.yml'
+VERDICT = ROOT / 'scripts' / 'loop-verdict.py'
 
 # The commit the fixtures pretend to review. The workflow uses the commit it
 # runs on; a check cannot know it, so it makes one up and requires the
@@ -476,6 +477,127 @@ def main() -> int:
         unknown = sorted(used - declared)
         check('the caller reads only outputs the review declares',
               not unknown, ', '.join(unknown))
+
+    # The policy: what the merged counts mean for this patch.
+    def policy(env: dict[str, str]) -> tuple[int, str, dict[str, str]]:
+        return run(VERDICT, env)
+
+    code, out, written = policy({
+        'REVIEW_STATUS': 'passed',
+        'REVIEW_COUNTS': json.dumps({'critical': 1, 'high': 0, 'medium': 0, 'low': 0}),
+        'REVIEW_BLOCK_ON': json.dumps(['critical']),
+        'REVIEW_ADVISORY_ON': json.dumps(['low']),
+    })
+    check('a finding the policy blocks stops the patch', written.get('status') == 'blocked',
+          written.get('status', ''))
+    check('  and the workflow is told', written.get('blocked') == 'true',
+          written.get('blocked', ''))
+
+    code, out, written = policy({
+        'REVIEW_STATUS': 'passed',
+        'REVIEW_COUNTS': json.dumps({'critical': 0, 'high': 1, 'medium': 0, 'low': 0}),
+        'REVIEW_BLOCK_ON': json.dumps(['critical']),
+        'REVIEW_ADVISORY_ON': json.dumps(['low']),
+    })
+    check('a finding below the blocking floor does not stop the patch',
+          written.get('status') == 'advisory', written.get('status', ''))
+
+    # A floor, not a list of exact severities: `block_on: [high]` blocks on a
+    # high finding and on a critical one.
+    code, out, written = policy({
+        'REVIEW_STATUS': 'passed',
+        'REVIEW_COUNTS': json.dumps({'critical': 1}),
+        'REVIEW_BLOCK_ON': json.dumps(['high']),
+    })
+    check('a blocking floor covers everything above it',
+          written.get('status') == 'blocked', written.get('status', ''))
+
+    # The first version of the gate blocks nothing: a repository that has not
+    # said what should block keeps the behaviour it had.
+    code, out, written = policy({
+        'REVIEW_STATUS': 'passed',
+        'REVIEW_COUNTS': json.dumps({'critical': 1}),
+        'REVIEW_BLOCK_ON': json.dumps([]),
+        'REVIEW_ADVISORY_ON': json.dumps(['low']),
+    })
+    check('with nothing to block on, a finding is only reported',
+          written.get('status') == 'advisory' and written.get('blocked') == '',
+          written.get('status', ''))
+
+    # The two vocabularies are one scale: a repository may write either.
+    code, out, written = policy({
+        'REVIEW_STATUS': 'passed',
+        'REVIEW_COUNTS': json.dumps({'critical': 1}),
+        'REVIEW_BLOCK_ON': json.dumps(['must_fix']),
+    })
+    check("the loop's own severity names mean the same thing",
+          written.get('status') == 'blocked', written.get('status', ''))
+
+    code, out, written = policy({
+        'REVIEW_STATUS': 'missing',
+        'REVIEW_COUNTS': json.dumps({}),
+        'REVIEW_BLOCK_ON': json.dumps(['critical']),
+    })
+    check('a review that produced no verdict is not a clean review',
+          written.get('status') == 'missing', written.get('status', ''))
+
+    code, out, written = policy({
+        'REVIEW_STATUS': 'who knows',
+        'REVIEW_COUNTS': json.dumps({}),
+        'REVIEW_BLOCK_ON': json.dumps(['critical']),
+    })
+    check('a status nobody can read is not a clean review either',
+          written.get('status') == 'missing', written.get('status', ''))
+
+    code, out, written = policy({
+        'REVIEW_STATUS': 'passed',
+        'REVIEW_COUNTS': json.dumps({'critical': 1}),
+        'REVIEW_BLOCK_ON': json.dumps(['critical']),
+        'REVIEW_ON_DIFF': 'false',
+    })
+    check('a repository that turns the review off is obeyed',
+          written.get('status') == 'advisory', written.get('status', ''))
+
+    # A policy nobody can read is not a policy. Treating it as "nothing
+    # blocks" would open exactly the pull requests the repository said to
+    # stop.
+    code, out, written = policy({
+        'REVIEW_STATUS': 'passed',
+        'REVIEW_COUNTS': json.dumps({'critical': 1}),
+        'REVIEW_BLOCK_ON': 'critical',
+    })
+    check('a policy that does not parse fails the run', code != 0, out)
+
+    # The receipt: one file that says what the gate judged, what the review
+    # found, and which commits ran.
+    with tempfile.TemporaryDirectory() as directory:
+        receipt = Path(directory) / 'loop-receipt.json'
+        receipt.write_text(json.dumps({
+            'schema': 1,
+            'gate': {'result': 'pass'},
+        }))
+        code, out, written = policy({
+            'REVIEW_STATUS': 'passed',
+            'REVIEW_COUNTS': json.dumps({'medium': 2}),
+            'REVIEW_MAX_SEVERITY': 'medium',
+            'REVIEW_REF': REF,
+            'REVIEW_BLOCK_ON': json.dumps(['critical']),
+            'REVIEW_ADVISORY_ON': json.dumps(['low']),
+            'GATE_REF': 'd' * 40,
+            'GATE_SHA': 'd' * 40,
+            'RECEIPT_FILE': str(receipt),
+        })
+        data = json.loads(receipt.read_text())
+    check('the receipt keeps what the gate judged', data['gate']['result'] == 'pass')
+    check('  the receipt names the gate commit', data['gate']['ref_sha'] == 'd' * 40,
+          str(data['gate'].get('ref_sha')))
+    check('  the receipt carries the review counts',
+          data['review']['finding_counts'] == {'medium': 2},
+          json.dumps(data.get('review', {}).get('finding_counts')))
+    check('  the receipt names the reviewed commit', data['review']['ref'] == REF,
+          str(data['review'].get('ref')))
+    check('  the receipt says the verdict', data['review']['status'] == 'advisory',
+          str(data['review'].get('status')))
 
     print(f'\n{checks} checks, {failures} failures')
     return 1 if failures else 0
