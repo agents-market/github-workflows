@@ -95,8 +95,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  AGENTSMARKET_CLI_VERSION: ${{ vars.AGENTSMARKET_CLI_VERSION || '0.33.0' }}
-  LAZY_FIX_VERSION: '0.1.3'
+  AGENTSMARKET_CLI_VERSION: ${{ vars.AGENTSMARKET_CLI_VERSION || '0.34.0' }}
+  LAZY_FIX_VERSION: '0.1.4'
   # The gate is fetched from the repository that owns it, at the ref that
   # passed the consumer smoke test. Pin a SHA in a fork that cannot take a
   # moving ref.
