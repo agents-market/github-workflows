@@ -437,35 +437,29 @@ jobs:
                   rel = rel[2:]
               return rel.lstrip('/')
 
-          # The finding's `path` is where the reviewer saw the problem; the
-          # analysis says where the fault is. They differ when the fix belongs
-          # in the file that *causes* it — finding #419 is quoted from
-          # inputs.ts and fixed by dropping two defaults in action.yml — and a
-          # patch that edits the right file was rejected as off-target.
+          # Which file a fix belongs in is a judgement call, and every rule
+          # that named one file rejected a correct patch: #419 is quoted from
+          # inputs.ts, its analysis says inputs.ts, and its fix is to drop two
+          # defaults in action.yml. Three rejections, three different guesses.
+          #
+          # What the applier can honestly require is smaller: every edited
+          # file must be one the model was *shown* (a path it invented is a
+          # patch nobody can review), and at least one edit must be outside a
+          # test (a test-only patch changes no behaviour). Whether the patch
+          # answers the finding is what the review and the human are for.
           source_rel = clean_rel(finding.get('path'))
           try:
               sent = set(json.loads(Path('/tmp/lazy-fix-inputs.json').read_text())['source_files'])
           except (OSError, ValueError, KeyError):
               sent = set()
-          analyzed_file = clean_rel(analysis.get('file'))
-          target_rel = analyzed_file if analyzed_file in sent else source_rel
-          # The finding's own line range is anchored to the quote it carries;
-          # the analysis line is the model's estimate and drifts by a few
-          # lines between two calls. When the fix is in the quoted file, the
-          # quoted range is the check. When it is in another file (finding
-          # #419: quoted from inputs.ts, fixed in action.yml), the finding
-          # has no line to check and the file is the constraint.
-          try:
-              finding_start = int(finding.get('start_line')) if finding.get('start_line') else None
-              finding_end = int(finding.get('end_line')) if finding.get('end_line') else None
-          except (TypeError, ValueError):
-              finding_start = finding_end = None
           spans, changed_lines = [], []
           by_file = {}
           for edit in edits:
               rel = clean_rel(edit.get('file'))
               if not rel or '..' in Path(rel).parts:
                   fail(f'edit path escapes the repository: {rel}')
+              if sent and rel not in sent:
+                  fail(f'edit file was not shown to the model: {rel}')
               by_file.setdefault(rel, []).append(edit)
           for rel, file_edits in by_file.items():
               path = (ROOT / rel).resolve()
@@ -504,13 +498,9 @@ jobs:
               applied.append(rel)
               spans.extend((rel, start, end) for _, _, _, _, start, end in planned)
 
-          if not any(rel == target_rel for rel, _, _ in spans):
-              fail(f'no edit touches the file the analysis names ({target_rel})')
-          if target_rel == source_rel and finding_start and not any(
-              rel == source_rel and start <= finding_end and finding_start <= end
-              for rel, start, end in spans
-          ):
-              fail(f'the edit does not touch the lines the finding quotes ({finding_start}-{finding_end})')
+          test_re = r'\.(test|spec)\.[cm]?[jt]sx?$'
+          if not any(not re.search(test_re, rel) for rel, _, _ in spans):
+              fail('every edit is in a test file — the patch changes no behaviour')
           meaningful = [line.strip() for line in changed_lines if line.strip()]
           if meaningful and all(
               line.startswith(('import ', '//', '/*', '*', '*/')) for line in meaningful
