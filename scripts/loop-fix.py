@@ -21,6 +21,17 @@ a pull request, and it is fetched separately, at the same ref, so that a
 change to the gate is a deliberate change and not a side effect of moving the
 caller.
 
+The loop runs in three jobs, because the test the model writes is code the
+model wrote:
+
+    fix     the model answers. The provider key is here and nowhere else.
+    verify  the gate runs the model's test. No key, no token, no write.
+    publish the patch is pushed and the draft pull request is opened.
+
+`fix` and `verify` hand the patch to each other as an artifact, so the
+answer never crosses a job boundary as a job output and never sits in a job
+that also holds a credential.
+
 Source of truth: this file. The workflow fetches it at `LOOP_GATE_REF` rather
 than carry a copy.
 """
@@ -29,8 +40,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 # The same three files the workflow used, in the same places. The paths are
@@ -47,13 +60,80 @@ FAILURE_FILE = Path(os.environ.get('FAILURE_FILE') or '/tmp/last-failure.json')
 GATE_FILE = Path(os.environ.get('GATE_FILE')
                  or (Path(os.environ.get('RUNNER_TEMP') or '/tmp') / 'loop-gate.py'))
 
+# The gate writes the diff, the changed files and the pull request text at
+# fixed paths; it does not take them from the environment. The verify job
+# copies them out of there into the artifact it uploads.
+GATE_OUTPUTS = {
+    'result.json': Path('/tmp/result.json'),
+    'changed.txt': Path('/tmp/changed.txt'),
+    'fix.diff': Path('/tmp/fix.diff'),
+}
+
+# The receipt the gate writes: one JSON per run, and it survives the log.
+RECEIPT_FILE = Path(os.environ.get('RECEIPT_FILE') or '/tmp/loop-receipt.json')
+
 # The repository the run is in. The workflow exports GITHUB_WORKSPACE.
 WORKSPACE = Path(os.environ.get('GITHUB_WORKSPACE') or '.').resolve()
+
+# The pull request the publish job opened, for the merge rung that follows.
+OPENED_URL = ''
+
+# The two directories the jobs hand to each other through. `fix` writes the
+# patch here and uploads it; `verify` downloads it, runs the gate and writes
+# what the gate produced into the other one; `publish` downloads that.
+#
+# They are read from the environment when they are used, not when this file is
+# imported, so a check can point them at a temporary directory.
+PATCH_DIR = 'PATCH_DIR'
+VERIFIED_DIR = 'VERIFIED_DIR'
+
+
+def patch_dir() -> Path:
+    """Where the model's answer waits to be uploaded."""
+    default = Path(os.environ.get('RUNNER_TEMP') or '/tmp') / 'loop-patch'
+    return Path(os.environ.get(PATCH_DIR) or default)
+
+
+def verified_dir() -> Path:
+    """Where the gate's verdict waits to be uploaded."""
+    default = Path(os.environ.get('RUNNER_TEMP') or '/tmp') / 'loop-verified'
+    return Path(os.environ.get(VERIFIED_DIR) or default)
+
 
 # A test file the fixer is shown is capped: a 120 000 character file is not
 # something a model reads.
 TEST_CAP = 120_000
 SOURCE_CAP = 200_000
+
+# The names the gate's own scrub list does not cover, plus the ones it does.
+# The gate removes these from the environment it hands to the test, but the
+# gate's list is a list of names and a name it does not know reaches the
+# test. So the environment the gate is started in is built without them: the
+# test inherits what the gate scrubs, and the gate's own parent holds
+# nothing either.
+#
+# `OPENCODE_API_KEY` is here because the gate does not scrub it, and the
+# third provider is the one a repository using `opencode` would have set.
+SECRET_NAMES = (
+    'GH_TOKEN', 'GITHUB_TOKEN',
+    'MINIMAX_API_KEY', 'OPENROUTER_API_KEY', 'OPENCODE_API_KEY',
+    'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'REPLICATE_API_TOKEN',
+    'ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
+    'ACTIONS_ID_TOKEN_REQUEST_URL',
+    'GITHUB_ENV', 'GITHUB_PATH', 'GITHUB_STATE', 'GITHUB_STEP_SUMMARY',
+)
+
+# The environment the gate runs in, and therefore the environment the model's
+# test runs in. It is built by name rather than inherited: a job that holds a
+# credential must not be able to leak it into a test, and an inherited
+# environment is only as safe as the list of names somebody remembered.
+def clean_env(extra: dict | None = None) -> dict:
+    """The environment the gate and the test run in: no token, no key."""
+    env = {name: value for name, value in os.environ.items()
+           if name not in SECRET_NAMES and not name.endswith('_API_KEY')
+           and not name.endswith('_API_TOKEN')}
+    env.update(extra or {})
+    return env
 
 
 # ---------------------------------------------------------------- outputs
@@ -180,6 +260,51 @@ def policy(root: Path | None = None, path: Path | None = None) -> dict:
     return out
 
 
+# The policy file and the repository variables, joined the way the workflow
+# joined them: the file wins, the variable is the fallback, and the default
+# is the last of all. The workflow used to write the join out at every call
+# site — `steps.policy.outputs.test_command || env.TEST_COMMAND` — and a call
+# site that forgot the join tested something else than the policy said.
+POLICY_DEFAULTS = {
+    'test_command': '',
+    'setup_command': '',
+    'working_directory': '.',
+    'test_glob': r'(^|/)tests?/|(^|/)__tests__/',
+    'require_test': 'true',
+    'test_failure': 'assertion',
+    'max_open_prs': '',
+    'repo_context': '',
+}
+
+
+def resolved_policy(root: Path | None = None) -> dict:
+    """The policy of this run: the file first, the variable second.
+
+    The variables arrive as environment variables, because that is how the
+    runner hands them over; the file is read from the checkout.
+    """
+    root = Path(root or WORKSPACE)
+    path = root / '.agentsmarket' / 'loop.yaml'
+    values = dict(POLICY_DEFAULTS)
+    variables = {
+        'test_command': 'TEST_COMMAND',
+        'setup_command': 'SETUP_COMMAND',
+        'working_directory': 'WORKING_DIR',
+        'test_glob': 'TEST_GLOB',
+        'require_test': 'REQUIRE_TEST',
+        'test_failure': 'TEST_FAILURE',
+        'max_open_prs': 'MAX_OPEN_PRS',
+        'repo_context': 'REPO_CONTEXT',
+    }
+    for key, name in variables.items():
+        values[key] = os.environ.get(name, '') or values[key]
+    if path.is_file():
+        for key, value in policy_values(load_yaml(path)).items():
+            if key in values and value:
+                values[key] = value
+    return values
+
+
 # ---------------------------------------------------------------- finding
 
 FINDING_BLOCK = re.compile(r'<!-- agentsmarket-finding -->\s*~~~~json\n(.*?)\n~~~~', re.S)
@@ -294,14 +419,15 @@ def ceiling_state(open_prs: int, max_open_prs: int, duplicate: int,
 
 def ceiling() -> int:
     """Count the open fix pull requests and decide whether to go on."""
-    test_command = os.environ.get('TEST_COMMAND', '')
+    values = resolved_policy()
+    test_command = values['test_command']
     if not test_command:
         error('Set the repository variable LAZY_FIX_TEST_COMMAND — a fix with '
               'no test gate is not opened.')
         return 1
     repo = os.environ['REPO']
     issue = os.environ['ISSUE']
-    max_open = int(os.environ.get('MAX') or 0)
+    max_open = int(os.environ.get('MAX') or values['max_open_prs'] or 0)
     open_prs = open_fix_prs(repo)
     duplicate = duplicate_fix_prs(repo, issue)
     print(f'open fix PRs: {open_prs} (ceiling {max_open}); '
@@ -487,12 +613,13 @@ def sources() -> int:
     """Collect the source files the fixer is shown."""
     root = WORKSPACE
     finding = json.loads(FINDING_FILE.read_text())
+    values = resolved_policy(root)
     env = {
         'PROVIDER': os.environ['PROVIDER'],
         'MODEL': os.environ['MODEL'],
-        'TEST_COMMAND': os.environ.get('TEST_COMMAND', ''),
-        'REQUIRE_TEST': os.environ.get('REQUIRE_TEST', ''),
-        'REPO_CONTEXT': os.environ.get('REPO_CONTEXT', ''),
+        'TEST_COMMAND': values['test_command'],
+        'REQUIRE_TEST': values['require_test'],
+        'REPO_CONTEXT': values['repo_context'],
     }
     inputs = build_inputs(root, finding, env)
     INPUTS_FILE.write_text(json.dumps(inputs))
@@ -501,10 +628,25 @@ def sources() -> int:
 
 
 # -------------------------------------------------------------------- fix
+#
+# The model answers here and nowhere else. The gate does not run in this job:
+# the gate runs the model's test, and the model's test is code the model
+# wrote. It runs in the `verify` job, which holds no key and no token.
 
 
-def run_attempt(attempt: int, pipeline_path: str, runner_temp: Path) -> bool:
-    """One attempt: run the fixer, then the gate. True when the gate passes."""
+def run_attempt(attempt: int, pipeline_path: str, runner_temp: Path) -> Path | None:
+    """One attempt: ask the model for a patch. The answer file, or None.
+
+    The gate used to run right here, and the attempt was spent when the gate
+    refused. Now the gate is in another job, so this asks the model and
+    writes its answer down; the gate reads the answer there.
+
+    An attempt is still spent when the pipeline fails or answers with
+    nothing: that is a provider that fell over, not a patch the gate
+    refused, and the second attempt is worth its money. A patch the gate
+    refuses is not retried here — the gate is in the `verify` job and there
+    is no key there to ask again.
+    """
     say(f'::group::Attempt {attempt}')
     out = runner_temp / f'fix-{attempt}.out'
     err = runner_temp / f'fix-{attempt}.err'
@@ -516,26 +658,43 @@ def run_attempt(attempt: int, pipeline_path: str, runner_temp: Path) -> bool:
     ], capture_output=True, text=True)
     out.write_text(done.stdout)
     err.write_text(done.stderr)
-    if done.returncode == 0:
-        gate_env = dict(os.environ)
-        # The gate reads the pipeline's answer, which is the file the attempt
-        # wrote.
-        gate_env['RESULT_FILE'] = str(out)
-        gate_env['FINDING_FILE'] = str(FINDING_FILE)
-        gate_env['INPUTS_FILE'] = str(INPUTS_FILE)
-        gate_env['FAILURE_FILE'] = str(FAILURE_FILE)
-        gate_env['CHANGED_FILE'] = str(CHANGED_FILE)
-        # The gate's own words reach the log: they are the reason the run
-        # stopped, and the receipt beside them.
-        passed = subprocess.run([sys.executable, str(GATE_FILE)], env=gate_env).returncode == 0
-        if passed:
-            say('::endgroup::')
-            return True
-    else:
+    if done.returncode != 0:
         tail = '\n'.join(err.read_text(errors='replace').splitlines()[-2:])
         say(f'::warning::the fix pipeline failed: {tail}')
+        say('::endgroup::')
+        return None
+    if not has_answer(done.stdout):
+        say('::warning::the fix pipeline returned no patch')
+        say('::endgroup::')
+        return None
     say('::endgroup::')
-    return False
+    return out
+
+
+def has_answer(text: str) -> bool:
+    """Does the output carry a patch?
+
+    The gate reads the answer the same way and refuses an answer with no
+    patch in it. This asks the same question one step earlier, so a provider
+    that answered with prose costs one attempt and not two.
+    """
+    decoder, index = json.JSONDecoder(), 0
+    clean = re.sub(r'\x1b\[[0-9;]*m', '', text)
+    # The agent CLI boxes its output; the gate strips the same prefix before
+    # it reads the answer, and an answer the gate can read must not be
+    # retried here as if the model had said nothing.
+    clean = re.sub(r'(?m)^\s*│ ?', '', clean)
+    while True:
+        found = clean.find('{', index)
+        if found < 0:
+            return False
+        try:
+            obj, index = decoder.raw_decode(clean, found)
+        except ValueError:
+            index = found + 1
+            continue
+        if isinstance(obj, dict) and 'analysis' in obj and 'fix' in obj:
+            return True
 
 
 def failure_reason() -> str:
@@ -546,31 +705,122 @@ def failure_reason() -> str:
         return 'no usable patch after two attempts'
 
 
+def patch_manifest(finding: dict) -> dict:
+    """What the verify job needs to know, besides the answer itself.
+
+    The test command, the setup command and the rest are the policy of the
+    run; they are read here, where the policy was read, and carried to the
+    verify job in the artifact. A verify job that re-read them would read
+    the repository variables again, and a variable that changed between the
+    two jobs would test something else than what was fixed.
+    """
+    values = resolved_policy()
+    return {
+        'test_command': values['test_command'],
+        'setup_command': values['setup_command'],
+        'working_directory': values['working_directory'],
+        'test_glob': values['test_glob'],
+        'require_test': values['require_test'],
+        'test_failure': values['test_failure'],
+        'issue_number': os.environ.get('ISSUE_NUMBER', ''),
+        'branch': branch_for(finding),
+    }
+
+
+def branch_for(finding: dict) -> str:
+    """The branch the patch lives on. The gate names it the same way."""
+    return f"agentsmarket/fix-{finding['id'][:12]}"
+
+
+def stage_patch(answer: Path, finding: dict) -> None:
+    """Write the patch artifact: the answer and what the gate needs."""
+    stage = patch_dir()
+    stage.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(answer, stage / 'result.json')
+    shutil.copyfile(FINDING_FILE, stage / 'finding.json')
+    shutil.copyfile(INPUTS_FILE, stage / 'lazy-fix-inputs.json')
+    (stage / 'verify.json').write_text(
+        json.dumps(patch_manifest(finding), indent=2) + '\n')
+
+
 def fix() -> int:
-    """Ask the fixer for a patch, twice, and let the gate decide."""
+    """Ask the fixer for a patch and stage it. The gate runs elsewhere.
+
+    The answer is written to the patch directory and uploaded as an artifact;
+    the verify job downloads it, runs the gate on it, and is the only job
+    that ever runs the model's test.
+    """
     runner_temp = Path(os.environ.get('RUNNER_TEMP') or '/tmp')
     pipeline_path = os.environ.get('PIPELINE_PATH', '')
+    answer = None
     for attempt in (1, 2):
-        if run_attempt(attempt, pipeline_path, runner_temp):
-            return 0
-    reason = failure_reason()
-    emit_plain('pr_ready', 'false')
-    emit_plain('reason', reason)
-    notice(reason)
+        answer = run_attempt(attempt, pipeline_path, runner_temp)
+        if answer:
+            break
+    if not answer:
+        reason = failure_reason()
+        emit_plain('pr_ready', 'false')
+        emit_plain('reason', reason)
+        notice(reason)
+        return 0
+    finding = json.loads(FINDING_FILE.read_text())
+    stage_patch(answer, finding)
+    emit_plain('pr_ready', 'true')
+    emit_plain('branch', branch_for(finding))
+    notice(f"the patch is staged in {patch_dir()}")
     return 0
+
+
+def patch() -> int:
+    """Collect the source files and ask the model for a patch.
+
+    The two were two steps in the workflow and one step here: the second
+    needs the first's file, and a step that reads a file the step before it
+    wrote is a step that only works in that order.
+    """
+    if sources():
+        return 1
+    return fix()
 
 
 # --------------------------------------------------------------- install
 
 
-def setup() -> int:
-    """The runner's own tools: the package manager and the CLI.
+def fetch_gate() -> int:
+    """Fetch the gate at `LOOP_GATE_REF`, the ref the caller trusts.
+
+    The gate is a separate file at a separate path so that a change to it is
+    a deliberate change and not a side effect of moving the caller. Fetching
+    it here keeps the ref in one place: the workflow fetches this script,
+    and this script fetches the gate.
+    """
+    ref = os.environ.get('LOOP_GATE_REF', 'latest')
+    url = (f'https://raw.githubusercontent.com/agents-market/github-workflows/'
+           f'{ref}/scripts/loop-gate.py')
+    target = GATE_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with urllib.request.urlopen(url) as response:  # noqa: S310 - the ref is pinned by the caller
+        body = response.read()
+    target.write_bytes(body)
+    # A script that does not compile is a broken gate, and a broken gate that
+    # runs is worse than one that does not.
+    compile(body, str(target), 'exec')
+    print(f'gate fetched: {url} -> {target}')
+    return 0
+
+
+def package_manager() -> int:
+    """Put a package manager on PATH, the way the runner's own node does.
 
     The job's PATH is not the host's PATH: one of this runner's instances
     was started without nvm, so `pnpm` existed on the machine and was
     'command not found' inside the job. corepack ships with Node and reads
     `packageManager` from package.json, so the job brings its own package
     manager instead of borrowing the runner's.
+
+    The verify job needs this too: the test it runs is the model's test, and
+    a test command like `pnpm test` needs the package manager. It needs
+    nothing else — no CLI, no identity, and no key.
     """
     runner_temp = Path(os.environ.get('RUNNER_TEMP') or '/tmp')
     binaries = runner_temp / 'bin'
@@ -583,6 +833,12 @@ def setup() -> int:
     # The shell, so a missing pnpm fails the way it failed before.
     subprocess.run(f'COREPACK_ENABLE_DOWNLOAD_PROMPT=0 "{binaries}/pnpm" --version',
                    shell=True, check=True)
+    return 0
+
+
+def setup() -> int:
+    """The runner's own tools: the package manager and the CLI."""
+    package_manager()
     version = os.environ.get('AGENTSMARKET_CLI_VERSION', '')
     subprocess.run(['npm', 'install', '-g', f'@agentsmarket/cli@{version}'], check=True)
     identity()
@@ -662,6 +918,124 @@ def push() -> int:
     return 0
 
 
+# ----------------------------------------------------------------- verify
+#
+# The gate runs here, in a job that holds no key and no token. The model's
+# test runs here too, and the environment it inherits is built by name in
+# `clean_env`: a test that reads /proc/$PPID/environ finds nothing.
+
+
+def verify() -> int:
+    """Run the gate on the staged patch. Fail closed.
+
+    The gate applies the model's snippets, runs the tests and writes the
+    diff, the changed files and the receipt. Those are what the publish job
+    needs, and they are written into the verified directory for it to
+    download.
+
+    A refusal is not an exception: the reason is the step output, and the
+    job fails so that nothing downstream runs.
+    """
+    stage = patch_dir()
+    manifest = json.loads((stage / 'verify.json').read_text())
+    if not GATE_FILE.is_file():
+        # The gate is fetched at the ref the caller trusts, and the caller
+        # fetches this script at that ref too: one ref, one place.
+        fetch_gate()
+    gate_env = clean_env({
+        'RESULT_FILE': str(stage / 'result.json'),
+        'FINDING_FILE': str(stage / 'finding.json'),
+        'INPUTS_FILE': str(stage / 'lazy-fix-inputs.json'),
+        'FAILURE_FILE': str(FAILURE_FILE),
+        'RECEIPT_FILE': str(RECEIPT_FILE),
+        'TEST_COMMAND': manifest['test_command'],
+        'SETUP_COMMAND': manifest['setup_command'],
+        'WORKING_DIR': manifest['working_directory'],
+        'TEST_GLOB': manifest['test_glob'],
+        'REQUIRE_TEST': manifest['require_test'],
+        'TEST_FAILURE': manifest['test_failure'],
+        'ISSUE_NUMBER': manifest['issue_number'],
+        'MIN_CONFIDENCE': os.environ.get('MIN_CONFIDENCE', '0.5'),
+    })
+    # The gate's own words reach the log: they are the reason the run
+    # stopped, and the receipt beside them.
+    passed = subprocess.run([sys.executable, str(GATE_FILE)], env=gate_env).returncode == 0
+    verified = verified_dir()
+    verified.mkdir(parents=True, exist_ok=True)
+    # The receipt is written whether the gate passed or refused, and it is
+    # the only record of what the gate saw: it is copied out either way.
+    if RECEIPT_FILE.is_file():
+        shutil.copyfile(RECEIPT_FILE, verified / 'loop-receipt.json')
+    if not passed:
+        reason = failure_reason()
+        emit_plain('pr_ready', 'false')
+        emit_plain('reason', reason)
+        notice(reason)
+        return 1
+    for name in ('result.json', 'changed.txt', 'fix.diff'):
+        shutil.copyfile(GATE_OUTPUTS[name], verified / name)
+    result = json.loads((verified / 'result.json').read_text())
+    # The gate wrote `pr_ready` and `diff` to the step outputs itself; the
+    # branch is the one thing it does not, and the publish job needs it.
+    emit_plain('branch', result['branch'])
+    notice(f"the patch is verified: {', '.join(result['files'])}")
+    return 0
+
+
+# ---------------------------------------------------------------- publish
+#
+# The branch is pushed here, with the token, in a job that runs no model
+# code. The patch it pushes is the diff the gate wrote and the gate tested.
+
+
+def publish() -> int:
+    """Apply the verified diff, push the branch and open the draft.
+
+    The diff is applied to a clean checkout: the tree this job starts from
+    is the base commit, and the gate's diff was made against it. The files
+    the gate changed are the files that are committed — the list is the
+    gate's, not a guess.
+
+    The receipt is read first. A receipt that says the gate failed is a
+    refusal to publish, not a patch to publish: the artifact is what the
+    verify job uploaded, and a job that uploaded it after a failure would
+    otherwise push a patch no test ever accepted.
+    """
+    verified = verified_dir()
+    receipt = json.loads((verified / 'loop-receipt.json').read_text())
+    if receipt.get('gate', {}).get('result') != 'pass':
+        error(f"the gate did not pass this patch: "
+              f"{receipt.get('gate', {}).get('reason') or 'the receipt says no'}")
+        return 1
+    result = json.loads((verified / 'result.json').read_text())
+    changed_text = (verified / 'changed.txt').read_text()
+    diff = (verified / 'fix.diff').read_text()
+    # The gate wrote the diff against the base commit; this job starts from
+    # it, so the patch applies cleanly or not at all.
+    applied = subprocess.run(['git', 'apply', '--whitespace=nowarn', '-'],
+                              input=diff, text=True, capture_output=True)
+    if applied.returncode != 0:
+        error(f'the verified patch does not apply to this checkout: {applied.stderr.strip()}')
+        return 1
+    # The gate's own list of changed files is what is committed.
+    CHANGED_FILE.write_text(
+        changed_text if changed_text.endswith('\n') else changed_text + '\n')
+    RESULT_FILE.write_text(json.dumps(result))
+    os.environ['BRANCH'] = result['branch']
+    push()
+    # The pull request text is the gate's, not this job's: the gate read the
+    # finding and the receipt, and this job has neither.
+    os.environ['TITLE'] = result['title']
+    os.environ['BODY'] = result['body']
+    open_pull_request()
+    # The `merge` rung of the ladder: a repository that does not allow
+    # auto-merge is a configuration, not a failure.
+    if os.environ.get('AUTO_MERGE') == 'true' and OPENED_URL:
+        os.environ['PR'] = OPENED_URL
+        merge()
+    return 0
+
+
 # ---------------------------------------------------------------- explain
 
 
@@ -721,6 +1095,7 @@ def open_pr(repo: str, branch: str) -> str:
 
 def open_pull_request() -> int:
     """Open the draft pull request, or update the one that is already open."""
+    global OPENED_URL
     repo = os.environ['REPO']
     issue = os.environ['ISSUE']
     branch = os.environ['BRANCH']
@@ -736,6 +1111,7 @@ def open_pull_request() -> int:
                         '--title', title, '--body', body], check=True)
         summary(f'Draft fix updated: {existing}')
         emit_plain('url', existing)
+        OPENED_URL = existing
     else:
         url = subprocess.check_output([
             'gh', 'pr', 'create', '--repo', repo, '--head', branch, '--base', base,
@@ -743,6 +1119,7 @@ def open_pull_request() -> int:
         ], text=True).strip()
         summary(f'Draft fix: {url}')
         emit_plain('url', url)
+        OPENED_URL = url
         subprocess.run(['gh', 'issue', 'comment', issue, '--repo', repo,
                         '--body', f'A draft fix is open for review: {url}'], check=True)
     return 0
@@ -835,11 +1212,15 @@ COMMANDS = {
     'ceiling': ceiling,
     'sources': sources,
     'fix': fix,
+    'patch': patch,
     'setup': setup,
+    'package-manager': package_manager,
     'identity': identity,
     'install': install,
     'meta': meta,
     'push': push,
+    'verify': verify,
+    'publish': publish,
     'explain': explain,
     'open': open_pull_request,
     'merge': merge,
