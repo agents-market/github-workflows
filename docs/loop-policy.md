@@ -48,7 +48,9 @@ tests:
   require_test: true
 
 limits:
-  # The ceiling on open fix pull requests; 0 = no ceiling.
+  # The ceiling on open fix pull requests; 0 = no ceiling. The review half
+  # (lazy-review-daily.yml) still reads LAZY_FIX_MAX_OPEN_PRS when it stops
+  # filing, so keep the two in step until the review has a policy reader.
   max_open_prs: 3
 
 # What a fix must follow. Written for a model that will edit this code:
