@@ -3,8 +3,7 @@
 # The setup, the variables, the policy file and the autonomy ladder are in
 # `docs/loop-policy.md` of agents-market/github-workflows; the logic of every
 # step below is in `scripts/loop-fix.py` and `scripts/loop-gate.py`, fetched
-# at `LOOP_GATE_REF`.
-# The jobs are three trust levels: fix holds the key, verify runs the model's test with no key or token, and publish pushes the patch.
+# at `LOOP_GATE_REF`. Three trust levels: fix holds the key, verify runs the test with no secret, publish pushes the patch.
 name: AI Issue Fix
 
 on:
@@ -168,8 +167,9 @@ jobs:
     # A pull request opened by GITHUB_TOKEN does not trigger `pull_request`, so the review is called explicitly. Pinned by SHA.
     uses: agents-market/github-workflows/.github/workflows/ai-review.yml@cef697f3c05e1085f68bc1b44d7524764c633a73
     with:
-      provider: ${{ vars.LAZY_FIX_PROVIDER || 'minimax' }}
-      model: ${{ vars.LAZY_FIX_MODEL }}
+      # The review of the fix is its own call; the reusable review reads MiniMax or OpenRouter keys only.
+      provider: ${{ vars.LAZY_FIX_REVIEW_PROVIDER || 'minimax' }}
+      model: ${{ vars.LAZY_FIX_REVIEW_MODEL }}
       diff_artifact: loop-verified-${{ github.run_id }}-${{ github.run_attempt }}
     secrets:
       MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
