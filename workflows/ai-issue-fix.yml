@@ -94,6 +94,18 @@ jobs:
         with:
           node-version: '22'
 
+      # The job's PATH is not the host's PATH: one of this runner's
+      # instances was started without nvm, so `pnpm` existed on the machine
+      # and was 'command not found' inside the job. corepack ships with Node
+      # and reads `packageManager` from package.json, so the job brings its
+      # own package manager instead of borrowing the runner's.
+      - name: Enable the package manager
+        run: |
+          set -euo pipefail
+          corepack enable --install-directory "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          COREPACK_ENABLE_DOWNLOAD_PROMPT=0 "$RUNNER_TEMP/bin/pnpm" --version
+
       - name: Install the agentsmarket CLI
         run: npm install -g "@agentsmarket/cli@${AGENTSMARKET_CLI_VERSION}"
 
