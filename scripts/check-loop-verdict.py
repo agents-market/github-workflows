@@ -241,6 +241,15 @@ def main() -> int:
     check('a verdict in a file named for another pipeline fails the run',
           code != 0, out)
 
+    # A file nobody asked for is not part of this review, and it is not
+    # ignored either.
+    code, out, written = verdicts(**{
+        f'verdict-{audit}': verdict(audit),
+        f'verdict-{style}': verdict(style),
+        'notes.txt': 'not a verdict',
+    })
+    check('a file this run did not ask for fails the run', code != 0, out)
+
     # A verdict about another commit is not a verdict about this one.
     code, out, written = verdicts(**{
         f'verdict-{audit}': verdict(audit),
@@ -278,6 +287,22 @@ def main() -> int:
         f'verdict-{style}': verdict(style),
     })
     check('a verdict that contradicts its counts fails the run', code != 0, out)
+
+    # A field nobody knows about is a place to hide something.
+    code, out, written = verdicts(**{
+        f'verdict-{audit}': verdict(audit, note='hello'),
+        f'verdict-{style}': verdict(style),
+    })
+    check('a verdict with a field nobody knows fails the run', code != 0, out)
+
+    # A field that is missing is a verdict with a hole in it.
+    broken = verdict(audit)
+    del broken['ref']
+    code, out, written = verdicts(**{
+        'verdict-code-review-security-audit': broken,
+        f'verdict-{style}': verdict(style),
+    })
+    check('a verdict with a field missing fails the run', code != 0, out)
 
     # A severity that does not match the counts.
     code, out, written = verdicts(**{
@@ -331,7 +356,7 @@ def main() -> int:
               body.get('finding_counts', {}).get('medium') == 1,
               json.dumps(body.get('finding_counts')))
         check('  the verdict names the attempt it belongs to',
-              body.get('attempt') == ATTEMPT, str(body.get('attempt')))
+              str(body.get('attempt')) == ATTEMPT, str(body.get('attempt')))
 
     code, out, _body = write_verdict({
         'SLUG': '../escape',
@@ -388,6 +413,30 @@ def main() -> int:
         'ATTEMPT': ATTEMPT,
     })
     check('a verdict that agrees with its counts is written', code == 0, out)
+
+    # The commit and the attempt bind a verdict to this run; a verdict that
+    # names neither is not a verdict about anything.
+    code, out, _body = write_verdict({
+        'SLUG': slug,
+        'STATUS': 'passed',
+        'MAX_SEVERITY': '',
+        'FAILED_COUNT': '0',
+        'COUNTS': json.dumps({}),
+        'REF': 'main',
+        'ATTEMPT': ATTEMPT,
+    })
+    check('a commit that is not a commit is refused', code != 0, out)
+
+    code, out, _body = write_verdict({
+        'SLUG': slug,
+        'STATUS': 'passed',
+        'MAX_SEVERITY': '',
+        'FAILED_COUNT': '0',
+        'COUNTS': json.dumps({}),
+        'REF': REF,
+        'ATTEMPT': 'first',
+    })
+    check('an attempt that is not an attempt is refused', code != 0, out)
 
     # The download of the verdicts is not exempt: a download that fails is a
     # review that did not happen, and it must not read as one that found

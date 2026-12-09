@@ -372,10 +372,20 @@ jobs:
           SEVERITIES = ('critical', 'high', 'medium', 'low')
           STATUSES = ('passed', 'failed')
           RANK = {'critical': 4, 'high': 3, 'medium': 2, 'low': 1}
+          COMMIT = re.compile(r'^[0-9a-f]{40}$')
 
           slug = os.environ.get('SLUG', '')
           if not PLAIN_NAME.match(slug):
               sys.exit(f"::error::the pipeline slug {slug!r} is not a plain name")
+
+          # The commit and the attempt are what bind a verdict to this run.
+          # A verdict that names neither is not a verdict about anything.
+          ref = os.environ.get('REF') or ''
+          if not COMMIT.match(ref):
+              sys.exit(f"::error::the reviewed commit {ref!r} is not a commit SHA")
+          attempt = os.environ.get('ATTEMPT') or ''
+          if not attempt.isdigit() or int(attempt) < 1:
+              sys.exit(f"::error::the run attempt {attempt!r} is not an attempt")
 
           status = os.environ.get('STATUS') or ''
           if status not in STATUSES:
@@ -427,8 +437,8 @@ jobs:
               'max_severity': max_severity or None,
               'failed_count': failed_count,
               'finding_counts': counts,
-              'ref': os.environ.get('REF') or None,
-              'attempt': os.environ.get('ATTEMPT') or None,
+              'ref': ref,
+              'attempt': int(attempt),
           }
           # The runner's own directory, not /tmp: two jobs on one machine must
           # not write the same name.
@@ -879,6 +889,10 @@ jobs:
           RANK = {'critical': 4, 'high': 3, 'medium': 2, 'low': 1}
           SEVERITIES = tuple(RANK)
           STATUSES = ('passed', 'failed')
+          # The whole shape of a verdict. A file with a field nobody knows
+          # about is a file somebody can hide something in.
+          FIELDS = {'pipeline', 'status', 'max_severity', 'failed_count',
+                    'finding_counts', 'ref', 'attempt'}
 
           expected = json.loads(os.environ['EXPECTED_PIPELINES'])
           expected_ref = os.environ['EXPECTED_REF']
@@ -905,6 +919,9 @@ jobs:
               if not isinstance(verdict, dict):
                   problems.append(f'{name}: not an object')
                   continue
+              if set(verdict) != FIELDS:
+                  problems.append(f'{name}: the fields are {sorted(verdict)}, not {sorted(FIELDS)}')
+                  continue
               slug = verdict.get('pipeline')
               if slug not in expected:
                   problems.append(f'{name}: the pipeline {slug!r} is not one this run asked for')
@@ -915,7 +932,7 @@ jobs:
                   # artifact.
                   problems.append(f'{name}: the file is named for another pipeline')
                   continue
-              if verdict.get('attempt') != expected_attempt:
+              if str(verdict.get('attempt')) != expected_attempt:
                   # Another attempt of this run wrote it. It is not this
                   # attempt's answer, and the pipeline it belongs to is
                   # missing from this attempt.
