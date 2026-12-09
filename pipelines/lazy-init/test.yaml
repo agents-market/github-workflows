@@ -1,0 +1,18 @@
+name: lazy-init mock test
+description: The interview asks what the snapshot cannot answer; the shape of the questions and the notes survives the output schema.
+pipeline: ./pipeline.yaml
+mock: true
+inputs:
+  mode: interview
+  goal: "Review the code nightly and open a tested draft fix for each finding."
+  repo_files:
+    package.json: '{"name":"demo","scripts":{"test":"vitest run","build":"tsc -p ."},"devDependencies":{"vitest":"^2.0.0","typescript":"^5.5.0"}}'
+    pnpm-workspace.yaml: 'packages:\n  - packages/*\n'
+    .github/workflows/ci.yml: 'jobs:\n  test:\n    steps:\n      - run: pnpm -r test\n'
+    src/format.ts: "export const version = '0.4.0';\n"
+    tests/format.test.ts: "import { expect, it } from 'vitest';\nimport { version } from '../src/format.js';\nit('is a version', () => { expect(version).toMatch(/^\\d+\\.\\d+\\.\\d+$/); });\n"
+assertions:
+  - type: exists
+    path: interview.questions
+  - type: exists
+    path: interview.notes

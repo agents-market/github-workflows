@@ -25,6 +25,12 @@
 #   secret  MINIMAX_API_KEY        the provider key
 #   variable LAZY_FIX_TEST_COMMAND how to run the tests, e.g. `npm test`
 #
+# Or write `.agentsmarket/loop.yaml` — `lazy-init` produces one — and let the
+# repository carry its own policy: tests.command, tests.setup,
+# tests.working_directory, tests.glob, tests.require_test,
+# limits.max_open_prs, conventions, autonomy. A value in the file wins over
+# the same setting in a repository variable; a missing file changes nothing.
+#
 # Optional variables:
 #
 #   LAZY_FIX_SETUP_COMMAND run before the tests, e.g. `npm ci`
@@ -37,7 +43,8 @@
 #                          0 = unlimited
 #   LAZY_FIX_AUTO_MERGE    `true` lets an issue-triggered run enable
 #                          auto-merge; a manual dispatch's auto_merge input
-#                          wins when it is true
+#                          wins when it is true. `autonomy: merge` in
+#                          loop.yaml does the same, and is the file'd form.
 #   LAZY_FIX_REPO_CONTEXT  what the project is and the conventions to follow
 #   LAZY_FIX_PROVIDER      default `minimax`
 #   LAZY_FIX_MODEL         default `MiniMax-M3`
@@ -89,7 +96,6 @@ env:
   REQUIRE_TEST: ${{ vars.LAZY_FIX_REQUIRE_TEST || 'true' }}
   WORKING_DIR: ${{ vars.LAZY_FIX_WORKING_DIR || '.' }}
   MAX_OPEN_PRS: ${{ vars.LAZY_FIX_MAX_OPEN_PRS || '3' }}
-  AUTO_MERGE: ${{ inputs.auto_merge || vars.LAZY_FIX_AUTO_MERGE || 'false' }}
   REPO_CONTEXT: ${{ vars.LAZY_FIX_REPO_CONTEXT || '' }}
 
 jobs:
@@ -108,10 +114,77 @@ jobs:
       body: ${{ steps.meta.outputs.body }}
       diff: ${{ steps.apply.outputs.diff }}
       reason: ${{ steps.apply.outputs.reason }}
+      auto_merge: ${{ steps.policy.outputs.auto_merge }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      # `.agentsmarket/loop.yaml` is the policy of the loop: it lives in the
+      # repository, so a fork carries it, and CI is not decided by settings
+      # nobody can diff. When the file is there it wins over the repository
+      # variables; when it is not, every variable behaves as before.
+      - name: Read the loop policy
+        id: policy
+        env:
+          DISPATCH_AUTO_MERGE: ${{ inputs.auto_merge }}
+          VAR_AUTO_MERGE: ${{ vars.LAZY_FIX_AUTO_MERGE }}
+        run: |
+          set -euo pipefail
+          python3 - "$GITHUB_OUTPUT" <<'PY'
+          import os, sys
+          from pathlib import Path
+
+          path = Path('.agentsmarket/loop.yaml')
+          out = {}
+          if path.is_file():
+              try:
+                  import yaml
+              except ImportError:
+                  # The runner image normally carries PyYAML; a self-hosted
+                  # one may not, and a policy file that cannot be read is not
+                  # a reason to run with the defaults nobody reviewed.
+                  import subprocess
+                  subprocess.run([sys.executable, '-m', 'pip', 'install', '--quiet', 'pyyaml'], check=True)
+                  import yaml
+              doc = yaml.safe_load(path.read_text()) or {}
+              if not isinstance(doc, dict):
+                  sys.exit(f'::error::{path} is not a mapping')
+
+              def text(value):
+                  if value is None:
+                      return ''
+                  if isinstance(value, bool):
+                      return 'true' if value else 'false'
+                  return str(value).strip()
+
+              tests = doc.get('tests') or {}
+              limits = doc.get('limits') or {}
+              autonomy = text(doc.get('autonomy'))
+              out = {
+                  'test_command': text(tests.get('command')),
+                  'setup_command': text(tests.get('setup')),
+                  'working_directory': text(tests.get('working_directory')),
+                  'test_glob': text(tests.get('glob')),
+                  'require_test': text(tests.get('require_test', True)),
+                  'max_open_prs': text(limits.get('max_open_prs')),
+                  'repo_context': text(doc.get('conventions')),
+                  'autonomy': autonomy,
+              }
+              print(f"policy: {path} — autonomy {autonomy or 'unset'}")
+
+          # The merge rung: a dispatch input wins, then the policy, then the
+          # variable that predates the file.
+          asked = any(
+              (os.environ.get(k) or '').lower() == 'true'
+              for k in ('DISPATCH_AUTO_MERGE', 'VAR_AUTO_MERGE')
+          )
+          out['auto_merge'] = 'true' if asked or out.get('autonomy') in ('merge', 'release') else ''
+
+          with open(sys.argv[1], 'a') as f:
+              for key, value in out.items():
+                  f.write(f'{key}<<AGENTSMARKET_EOF\n{value}\nAGENTSMARKET_EOF\n')
+          PY
 
       - uses: actions/setup-node@v4
         with:
@@ -217,7 +290,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
-          MAX: ${{ env.MAX_OPEN_PRS }}
+          MAX: ${{ steps.policy.outputs.max_open_prs || env.MAX_OPEN_PRS }}
+          TEST_COMMAND: ${{ steps.policy.outputs.test_command || env.TEST_COMMAND }}
           EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
@@ -251,10 +325,10 @@ jobs:
         id: sources
         if: steps.finding.outputs.skip != 'true' && steps.ceiling.outputs.skip != 'true'
         env:
-          WORKING_DIR: ${{ env.WORKING_DIR }}
-          REPO_CONTEXT: ${{ env.REPO_CONTEXT }}
-          TEST_COMMAND: ${{ env.TEST_COMMAND }}
-          REQUIRE_TEST: ${{ env.REQUIRE_TEST }}
+          WORKING_DIR: ${{ steps.policy.outputs.working_directory || env.WORKING_DIR }}
+          REPO_CONTEXT: ${{ steps.policy.outputs.repo_context || env.REPO_CONTEXT }}
+          TEST_COMMAND: ${{ steps.policy.outputs.test_command || env.TEST_COMMAND }}
+          REQUIRE_TEST: ${{ steps.policy.outputs.require_test || env.REQUIRE_TEST }}
           PROVIDER: ${{ env.PROVIDER }}
           MODEL: ${{ env.MODEL }}
         run: |
@@ -662,11 +736,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
-          TEST_COMMAND: ${{ env.TEST_COMMAND }}
-          SETUP_COMMAND: ${{ env.SETUP_COMMAND }}
-          TEST_GLOB: ${{ env.TEST_GLOB }}
-          WORKING_DIR: ${{ env.WORKING_DIR }}
-          REQUIRE_TEST: ${{ env.REQUIRE_TEST }}
+          TEST_COMMAND: ${{ steps.policy.outputs.test_command || env.TEST_COMMAND }}
+          SETUP_COMMAND: ${{ steps.policy.outputs.setup_command || env.SETUP_COMMAND }}
+          TEST_GLOB: ${{ steps.policy.outputs.test_glob || env.TEST_GLOB }}
+          WORKING_DIR: ${{ steps.policy.outputs.working_directory || env.WORKING_DIR }}
+          REQUIRE_TEST: ${{ steps.policy.outputs.require_test || env.REQUIRE_TEST }}
           MIN_CONFIDENCE: '0.5'
         run: |
           set -euo pipefail
@@ -734,11 +808,25 @@ jobs:
           REASON: ${{ steps.apply.outputs.reason }}
         run: |
           set -euo pipefail
-          gh issue comment "$ISSUE" --repo "$REPO" --body "The loop tried to fix this finding and stopped:
+          # A re-run of an issue that already has a draft: saying "nothing was
+          # pushed" next to an open pull request reads as if that one is gone.
+          EXISTING=$(gh pr list --repo "$REPO" --state open \
+            --search "Closes #$ISSUE in:body" --json url -q '.[0].url // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$ISSUE" --repo "$REPO" --body "The loop tried to fix this finding and stopped:
+
+          > $REASON
+
+          No new patch was pushed. The earlier draft for this finding is still open and unchanged: $EXISTING
+
+          The run is at ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
+          else
+            gh issue comment "$ISSUE" --repo "$REPO" --body "The loop tried to fix this finding and stopped:
 
           > $REASON
 
           Nothing was pushed. The run is at ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
+          fi
 
   review:
     name: Review the fix
@@ -792,7 +880,7 @@ jobs:
       # auto-merge is a configuration, not a failure: say so and leave the
       # pull request a human can merge.
       - name: Merge it when asked
-        if: env.AUTO_MERGE == 'true'
+        if: needs.fix.outputs.auto_merge == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
