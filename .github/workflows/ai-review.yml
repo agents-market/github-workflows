@@ -334,9 +334,13 @@ jobs:
       # inline comments — never by the model. A model that counts a list it is
       # writing gets it wrong, and we measured it: one run in ten said
       # "8 findings" over ten.
+      #
+      # A verdict that cannot be read is not written. This step fails the job
+      # when the review produced something that is not a verdict, because a
+      # gate that treats an unreadable verdict as a clean review is the bug
+      # the verdict exists to remove.
       - name: Write the verdict
         if: always()
-        continue-on-error: true
         env:
           SLUG: ${{ matrix.pipeline.slug }}
           STATUS: ${{ steps.review_retry.outputs.status || steps.review.outputs.status }}
@@ -347,35 +351,58 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, os
+          import json, os, re, sys
 
-          def number(name):
-              try:
-                  return int(os.environ.get(name) or 0)
-              except ValueError:
-                  return 0
+          # The slug becomes a file name and an artifact name. It has to start
+          # with a letter or a digit: `..` and `-x` are names that mean
+          # something else to a shell and to a path.
+          PLAIN_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
+          SEVERITIES = ('critical', 'high', 'medium', 'low')
+          STATUSES = ('passed', 'failed')
+
+          slug = os.environ.get('SLUG', '')
+          if not PLAIN_NAME.match(slug):
+              sys.exit(f"::error::the pipeline slug {slug!r} is not a plain name")
+
+          status = os.environ.get('STATUS') or ''
+          if status not in STATUSES:
+              sys.exit(f"::error::the review reported the status {status!r}, which is not one of {STATUSES}")
+
+          max_severity = os.environ.get('MAX_SEVERITY') or ''
+          if max_severity and max_severity not in SEVERITIES:
+              sys.exit(f"::error::the review reported the severity {max_severity!r}, which is not one of {SEVERITIES}")
+
+          failed_count = os.environ.get('FAILED_COUNT') or '0'
+          try:
+              failed_count = int(failed_count)
+          except ValueError:
+              sys.exit(f"::error::the review reported the count {failed_count!r}, which is not a count")
 
           counts = {}
           try:
               parsed = json.loads(os.environ.get('COUNTS') or '')
           except ValueError:
-              parsed = {}
-          if isinstance(parsed, dict):
-              for severity, found in parsed.items():
-                  try:
-                      counts[str(severity)] = int(found)
-                  except (TypeError, ValueError):
-                      continue
+              sys.exit('::error::the review reported finding counts that are not JSON')
+          if not isinstance(parsed, dict):
+              sys.exit('::error::the review reported finding counts that are not an object')
+          for severity, found in parsed.items():
+              # Only the four severities the review reports, and only counts
+              # that are counts. A verdict nobody can read is not a verdict.
+              if str(severity) not in SEVERITIES:
+                  sys.exit(f"::error::the review reported the severity {severity!r}, which is not one of {SEVERITIES}")
+              if isinstance(found, bool) or not isinstance(found, int) or found < 0:
+                  sys.exit(f"::error::the review reported the count {found!r} for {severity!r}, which is not a count")
+              counts[str(severity)] = found
 
           verdict = {
-              'pipeline': os.environ.get('SLUG', ''),
-              'status': os.environ.get('STATUS') or '',
-              'max_severity': os.environ.get('MAX_SEVERITY') or None,
-              'failed_count': number('FAILED_COUNT'),
+              'pipeline': slug,
+              'status': status,
+              'max_severity': max_severity or None,
+              'failed_count': failed_count,
               'finding_counts': counts,
               'ref': os.environ.get('REF') or None,
           }
-          with open(f"/tmp/verdict-{verdict['pipeline']}.json", 'w') as handle:
+          with open(f"/tmp/verdict-{slug}.json", 'w') as handle:
               json.dump(verdict, handle, indent=2)
           print(f"verdict: {json.dumps(verdict)}")
           PY
@@ -791,34 +818,89 @@ jobs:
         id: aggregate
         env:
           VERDICT_DIR: ${{ runner.temp }}/verdicts
+          # The pipelines this run asked for. A verdict from a pipeline that
+          # was not asked for is not a verdict about this diff, and a verdict
+          # about another commit is not a verdict about this one. The list is
+          # the matrix above, and `scripts/check-loop-verdict.py` fails when
+          # the two drift apart.
+          EXPECTED_PIPELINES: '["code-review-security-audit","style-review"]'
+          EXPECTED_REF: ${{ github.sha }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import glob, json, os
+          import glob, json, os, sys
 
           RANK = {'critical': 4, 'high': 3, 'medium': 2, 'low': 1}
+          SEVERITIES = tuple(RANK)
+          STATUSES = ('passed', 'failed')
 
-          verdicts = []
+          expected = json.loads(os.environ['EXPECTED_PIPELINES'])
+          expected_ref = os.environ['EXPECTED_REF']
+          problems = []
+          verdicts = {}
+
           for path in sorted(glob.glob(os.path.join(os.environ['VERDICT_DIR'], '*.json'))):
+              name = os.path.basename(path)
               try:
                   with open(path) as handle:
-                      verdicts.append(json.load(handle))
-              except (OSError, ValueError):
+                      verdict = json.load(handle)
+              except (OSError, ValueError) as error:
+                  problems.append(f'{name}: cannot be read ({error})')
                   continue
+              if not isinstance(verdict, dict):
+                  problems.append(f'{name}: not an object')
+                  continue
+              slug = verdict.get('pipeline')
+              if slug not in expected:
+                  problems.append(f'{name}: the pipeline {slug!r} is not one this run asked for')
+                  continue
+              if slug in verdicts:
+                  problems.append(f'{name}: the pipeline {slug!r} was reported twice')
+                  continue
+              if verdict.get('status') not in STATUSES:
+                  problems.append(f'{name}: the status {verdict.get("status")!r} is not one of {STATUSES}')
+                  continue
+              if verdict.get('ref') != expected_ref:
+                  problems.append(f'{name}: it reviewed {verdict.get("ref")!r}, not {expected_ref}')
+                  continue
+              counts = verdict.get('finding_counts')
+              if not isinstance(counts, dict):
+                  problems.append(f'{name}: the finding counts are not an object')
+                  continue
+              bad = next(
+                  (severity for severity, found in counts.items()
+                   if severity not in SEVERITIES
+                   or isinstance(found, bool) or not isinstance(found, int) or found < 0),
+                  None,
+              )
+              if bad is not None:
+                  problems.append(f'{name}: {bad!r} is not a severity with a count')
+                  continue
+              verdicts[slug] = verdict
 
+          # A verdict that cannot be read is not a clean review, and a run that
+          # says it reviewed something else is not a review of this diff. Both
+          # end the aggregation: the job fails, and the caller reads a failed
+          # job as "no verdict", not as "nothing found".
+          if problems:
+              for problem in problems:
+                  print(f'::error::{problem}')
+              sys.exit(1)
+
+          missing = [slug for slug in expected if slug not in verdicts]
           counts = {}
-          for verdict in verdicts:
-              for severity, found in (verdict.get('finding_counts') or {}).items():
-                  try:
-                      counts[str(severity)] = counts.get(str(severity), 0) + int(found)
-                  except (TypeError, ValueError):
-                      continue
+          for verdict in verdicts.values():
+              for severity, found in verdict['finding_counts'].items():
+                  counts[severity] = counts.get(severity, 0) + found
 
-          worst = max((RANK[s] for s, n in counts.items() if n and s in RANK), default=0)
+          worst = max((RANK[s] for s, n in counts.items() if n), default=0)
           max_severity = next((s for s in sorted(RANK, key=RANK.get, reverse=True) if counts.get(s)), '')
-          if not verdicts:
+          if missing:
+              # A pipeline that did not report is a review that did not
+              # complete. It is not a clean review, and it is not a failed
+              # review either: nobody knows what it would have said.
               status = 'missing'
-          elif any(v.get('status') == 'failed' for v in verdicts):
+          elif any(v['status'] == 'failed' for v in verdicts.values()):
               status = 'failed'
           else:
               status = 'passed'
@@ -827,7 +909,7 @@ jobs:
               handle.write(f'status={status}\n')
               handle.write(f'finding_counts={json.dumps(counts, sort_keys=True)}\n')
               handle.write(f'max_severity={max_severity}\n')
-              handle.write(f"ref={next((v.get('ref') for v in verdicts if v.get('ref')), '')}\n")
+              handle.write(f'ref={expected_ref}\n')
               handle.write('pipelines=' + json.dumps([
                   {
                       'pipeline': v.get('pipeline'),
@@ -835,7 +917,7 @@ jobs:
                       'max_severity': v.get('max_severity'),
                       'finding_counts': v.get('finding_counts') or {},
                   }
-                  for v in verdicts
+                  for v in verdicts.values()
               ]) + '\n')
           print(f"verdict: {status} — {json.dumps(counts, sort_keys=True)} — worst rank {worst}")
           PY

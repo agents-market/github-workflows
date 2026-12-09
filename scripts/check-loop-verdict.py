@@ -8,8 +8,9 @@ found — how many findings of which severity, against which commit — and the
 code that produces that answer lives in a workflow file, where nothing runs it
 until GitHub does:
 
-  * `.github/workflows/ai-review.yml` merges the per-pipeline verdicts;
-  * `workflows/ai-issue-fix.yml` applies the repository's policy to them.
+  * `.github/workflows/ai-review.yml` writes one verdict per pipeline and
+    merges them into one;
+  * `workflows/ai-issue-fix.yml` applies the repository's policy to it.
 
 So this file takes the python out of the workflow, runs it against fixtures,
 and says what it decided. A logic error in a heredoc is otherwise invisible
@@ -36,6 +37,11 @@ ROOT = Path(__file__).resolve().parent.parent
 AI_REVIEW = ROOT / '.github' / 'workflows' / 'ai-review.yml'
 AI_ISSUE_FIX = ROOT / 'workflows' / 'ai-issue-fix.yml'
 
+# The commit the fixtures pretend to review. The workflow uses the commit it
+# runs on; a check cannot know it, so it makes one up and requires the
+# verdicts to agree with it.
+REF = 'c' * 40
+
 failures = 0
 checks = 0
 
@@ -50,21 +56,26 @@ def check(name: str, ok: bool, detail: str = '') -> None:
         print(f'FAIL {name}{f" — {detail}" if detail else ""}')
 
 
-def step_script(path: Path, name: str) -> str:
-    """The python a workflow step runs, taken out of the workflow file."""
+def step_spec(path: Path, name: str) -> dict:
+    """The workflow step with this name."""
     spec = yaml.safe_load(path.read_text())
     for job in (spec.get('jobs') or {}).values():
         for step in job.get('steps') or []:
-            if step.get('name') != name:
-                continue
-            match = re.search(r"<<'PY'\n(.*?)\nPY\n", step.get('run') or '', re.S)
-            if not match:
-                raise SystemExit(f'step {name!r} in {path.name} has no python heredoc')
-            return textwrap.dedent(match.group(1))
+            if step.get('name') == name:
+                return step
     raise SystemExit(f'no step named {name!r} in {path}')
 
 
-def run(script: str, env: dict[str, str], args: list[str] | None = None) -> tuple[int, str, dict[str, str]]:
+def step_script(path: Path, name: str) -> str:
+    """The python a workflow step runs, taken out of the workflow file."""
+    step = step_spec(path, name)
+    match = re.search(r"<<'PY'\n(.*?)\nPY\n", step.get('run') or '', re.S)
+    if not match:
+        raise SystemExit(f'step {name!r} in {path.name} has no python heredoc')
+    return textwrap.dedent(match.group(1))
+
+
+def run(script: str, env: dict[str, str]) -> tuple[int, str, dict[str, str]]:
     """Run the extracted script and read what it wrote to GITHUB_OUTPUT."""
     with tempfile.TemporaryDirectory() as directory:
         output = Path(directory) / 'output'
@@ -73,7 +84,7 @@ def run(script: str, env: dict[str, str], args: list[str] | None = None) -> tupl
         environment.update(env)
         environment['GITHUB_OUTPUT'] = str(output)
         done = subprocess.run(
-            [sys.executable, '-', *(args or [])],
+            [sys.executable, '-'],
             input=script, env=environment, capture_output=True, text=True,
         )
         written = {}
@@ -89,30 +100,55 @@ def main() -> int:
         print(f'no {AI_REVIEW}', file=sys.stderr)
         return 1
 
+    spec = yaml.safe_load(AI_REVIEW.read_text())
     merge = step_script(AI_REVIEW, 'Merge the verdicts')
+    merge_env = step_spec(AI_REVIEW, 'Merge the verdicts').get('env') or {}
+    expected = json.loads(merge_env['EXPECTED_PIPELINES'])
+
+    # The list of pipelines the aggregation expects is written by hand in the
+    # workflow; the matrix above it is the truth. Two copies that drift mean
+    # the aggregation rejects a review that did run.
+    matrix = spec['jobs']['review']['strategy']['matrix']['pipeline']
+    check('the aggregation expects exactly the pipelines the matrix runs',
+          sorted(expected) == sorted(entry['slug'] for entry in matrix),
+          f"{expected} vs {[entry['slug'] for entry in matrix]}")
+
+    def verdicts(**files) -> tuple[int, str, dict[str, str]]:
+        """Run the aggregation over the given verdicts."""
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / 'verdicts'
+            folder.mkdir()
+            for name, body in files.items():
+                (folder / f'{name}.json').write_text(json.dumps(body))
+            return run(merge, {
+                'VERDICT_DIR': str(folder),
+                'EXPECTED_PIPELINES': merge_env['EXPECTED_PIPELINES'],
+                'EXPECTED_REF': REF,
+            })
+
+    def verdict(slug: str, **overrides) -> dict:
+        body = {
+            'pipeline': slug,
+            'status': 'passed',
+            'max_severity': None,
+            'failed_count': 0,
+            'finding_counts': {'critical': 0, 'high': 0, 'medium': 0, 'low': 0},
+            'ref': REF,
+        }
+        body.update(overrides)
+        return body
+
+    audit, style = expected[0], expected[1]
 
     # Two pipelines, one of them critical. The counts are merged — a caller
     # that reads only one pipeline's counts reads half the review.
-    with tempfile.TemporaryDirectory() as directory:
-        verdicts = Path(directory) / 'verdicts'
-        verdicts.mkdir()
-        (verdicts / 'review-verdict-audit.json').write_text(json.dumps({
-            'pipeline': 'code-review-security-audit',
-            'status': 'failed',
-            'max_severity': 'critical',
-            'failed_count': 1,
-            'finding_counts': {'critical': 1, 'high': 0, 'medium': 2, 'low': 0},
-            'ref': 'a' * 40,
-        }))
-        (verdicts / 'review-verdict-style.json').write_text(json.dumps({
-            'pipeline': 'style-review',
-            'status': 'passed',
-            'max_severity': 'medium',
-            'failed_count': 0,
-            'finding_counts': {'critical': 0, 'high': 0, 'medium': 1, 'low': 3},
-            'ref': 'a' * 40,
-        }))
-        code, out, written = run(merge, {'VERDICT_DIR': str(verdicts)})
+    code, out, written = verdicts(
+        **{'review-verdict-audit': verdict(audit, status='failed', max_severity='critical',
+                                           failed_count=1,
+                                           finding_counts={'critical': 1, 'high': 0, 'medium': 2, 'low': 0}),
+           'review-verdict-style': verdict(style, max_severity='medium',
+                                           finding_counts={'critical': 0, 'high': 0, 'medium': 1, 'low': 3})},
+    )
     check('merges the verdicts of every pipeline', code == 0, out)
     check('  the status is the worst of the pipelines', written.get('status') == 'failed',
           written.get('status', ''))
@@ -122,7 +158,7 @@ def main() -> int:
           written.get('finding_counts', ''))
     check('  the worst severity is named', written.get('max_severity') == 'critical',
           written.get('max_severity', ''))
-    check('  the reviewed commit is carried through', written.get('ref') == 'a' * 40,
+    check('  the reviewed commit is carried through', written.get('ref') == REF,
           written.get('ref', ''))
     check('  every pipeline is listed', len(json.loads(written.get('pipelines') or '[]')) == 2,
           written.get('pipelines', ''))
@@ -130,39 +166,143 @@ def main() -> int:
     # A finding below the action's own threshold is still a finding: the
     # action's `fail_on` decides whether the *job* is red, not whether the
     # caller may block a patch on it.
-    with tempfile.TemporaryDirectory() as directory:
-        verdicts = Path(directory) / 'verdicts'
-        verdicts.mkdir()
-        (verdicts / 'review-verdict-audit.json').write_text(json.dumps({
-            'pipeline': 'code-review-security-audit',
-            'status': 'passed',
-            'max_severity': 'medium',
-            'failed_count': 0,
-            'finding_counts': {'critical': 0, 'high': 0, 'medium': 1, 'low': 0},
-            'ref': 'b' * 40,
-        }))
-        code, out, written = run(merge, {'VERDICT_DIR': str(verdicts)})
+    code, out, written = verdicts(**{
+        'review-verdict-audit': verdict(audit, max_severity='medium',
+                                        finding_counts={'critical': 0, 'high': 0, 'medium': 1, 'low': 0}),
+        'review-verdict-style': verdict(style),
+    })
     check('a finding below the action threshold is still counted',
           json.loads(written.get('finding_counts') or '{}').get('medium') == 1,
           written.get('finding_counts', ''))
-    check('  and the job status is the action\'s own verdict',
+    check("  and the job status is the action's own verdict",
           written.get('status') == 'passed', written.get('status', ''))
 
     # No verdict at all. "The review did not run" is not "the review found
     # nothing", and a caller that cannot tell them apart gates on noise.
-    with tempfile.TemporaryDirectory() as directory:
-        verdicts = Path(directory) / 'verdicts'
-        verdicts.mkdir()
-        code, out, written = run(merge, {'VERDICT_DIR': str(verdicts)})
+    code, out, written = verdicts()
     check('a review that produced no verdict says missing',
           written.get('status') == 'missing', written.get('status', ''))
     check('  and reports no findings', written.get('finding_counts') == '{}',
           written.get('finding_counts', ''))
 
+    # One pipeline did not report. The review did not complete, and nobody
+    # knows what the missing half would have said.
+    code, out, written = verdicts(**{'review-verdict-style': verdict(style)})
+    check('a pipeline that did not report says missing',
+          code == 0 and written.get('status') == 'missing',
+          f'{code} {written.get("status", "")}')
+
+    # A verdict from a pipeline this run did not ask for is not a verdict
+    # about this diff.
+    code, out, written = verdicts(**{
+        'review-verdict-audit': verdict(audit),
+        'review-verdict-style': verdict(style),
+        'review-verdict-other': verdict('some-other-pipeline'),
+    })
+    check('a verdict from a pipeline that was not asked for fails the run',
+          code != 0, out)
+
+    # A verdict about another commit is not a verdict about this one.
+    code, out, written = verdicts(**{
+        'review-verdict-audit': verdict(audit),
+        'review-verdict-style': verdict(style, ref='d' * 40),
+    })
+    check('a verdict about another commit fails the run', code != 0, out)
+
+    # A status nobody can read is not a pass. Treating it as one is how a
+    # broken review turns into a green gate.
+    code, out, written = verdicts(**{
+        'review-verdict-audit': verdict(audit),
+        'review-verdict-style': verdict(style, status='unknown'),
+    })
+    check('a status that is not passed or failed fails the run', code != 0, out)
+
+    # A count that is not a count.
+    code, out, written = verdicts(**{
+        'review-verdict-audit': verdict(audit),
+        'review-verdict-style': verdict(style, finding_counts={'critical': -1}),
+    })
+    check('a count that is not a count fails the run', code != 0, out)
+
+    # A severity the review does not report.
+    code, out, written = verdicts(**{
+        'review-verdict-audit': verdict(audit),
+        'review-verdict-style': verdict(style, finding_counts={'catastrophic': 1}),
+    })
+    check('a severity the review does not report fails the run', code != 0, out)
+
+    # The same pipeline twice: one of them is not the verdict.
+    code, out, written = verdicts(**{
+        'review-verdict-audit': verdict(audit),
+        'review-verdict-style': verdict(style),
+        'review-verdict-style-again': verdict(style, max_severity='critical'),
+    })
+    check('the same pipeline reported twice fails the run', code != 0, out)
+
+    # The step that writes a verdict writes nothing that cannot be read.
+    write = step_script(AI_REVIEW, 'Write the verdict')
+
+    def write_verdict(env: dict[str, str]) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory() as directory:
+            environment = dict(os.environ)
+            environment.update(env)
+            done = subprocess.run(
+                [sys.executable, '-'], input=write, env=environment,
+                capture_output=True, text=True, cwd=directory,
+            )
+            return done.returncode, done.stdout + done.stderr
+
+    slug = 'check-loop-verdict-probe'
+    code, out = write_verdict({
+        'SLUG': slug,
+        'STATUS': 'passed',
+        'MAX_SEVERITY': 'medium',
+        'FAILED_COUNT': '0',
+        'COUNTS': json.dumps({'critical': 0, 'high': 0, 'medium': 1, 'low': 0}),
+        'REF': REF,
+    })
+    check('a verdict the review can write is written', code == 0, out)
+    written_file = Path('/tmp') / f'verdict-{slug}.json'
+    if written_file.is_file():
+        body = json.loads(written_file.read_text())
+        check('  the counts are in the verdict',
+              body.get('finding_counts', {}).get('medium') == 1,
+              json.dumps(body.get('finding_counts')))
+        written_file.unlink()
+
+    code, out = write_verdict({
+        'SLUG': '../escape',
+        'STATUS': 'passed',
+        'MAX_SEVERITY': '',
+        'FAILED_COUNT': '0',
+        'COUNTS': json.dumps({}),
+        'REF': REF,
+    })
+    check('a slug that is not a plain name is refused', code != 0, out)
+
+    code, out = write_verdict({
+        'SLUG': slug,
+        'STATUS': '',
+        'MAX_SEVERITY': '',
+        'FAILED_COUNT': '0',
+        'COUNTS': json.dumps({}),
+        'REF': REF,
+    })
+    check('a review that reported no status is refused', code != 0, out)
+
+    code, out = write_verdict({
+        'SLUG': slug,
+        'STATUS': 'passed',
+        'MAX_SEVERITY': '',
+        'FAILED_COUNT': '0',
+        'COUNTS': json.dumps({'critical': 'many'}),
+        'REF': REF,
+    })
+    check('a count that is not a count is refused', code != 0, out)
+
     # The contract between the two files: an output the reusable workflow does
     # not declare reads as an empty string, and an empty string reads as "the
     # review found nothing".
-    spec = yaml.safe_load(AI_REVIEW.read_text())
     declared = set((spec.get(True) or {}).get('workflow_call', {}).get('outputs') or {})
     check('the reusable workflow declares the verdict outputs',
           {'review_status', 'review_finding_counts', 'review_max_severity',
