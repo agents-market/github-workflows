@@ -33,6 +33,11 @@ The patch travels between the jobs as an **artifact**, not as a job output:
 from `verify`. The verified artifact carries `result.json`, `changed.txt`,
 `fix.diff` and `loop-receipt.json`.
 
+The review takes the diff the same way: it downloads `loop-verified-…` and
+reads `fix.diff` from it, so the diff never rides a job output, which GitHub
+caps at 1 MB. The `code_diff` input remains for a caller that already has a
+diff and no artifact.
+
 The gate's own environment is built by name — no `GH_TOKEN`, no `GITHUB_TOKEN`,
 no provider key reaches it — so a test that reads `/proc/$PPID/environ` finds
 nothing. The gate also scrubs a list of names before it runs the test; the
