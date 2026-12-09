@@ -38,6 +38,13 @@ reads `fix.diff` from it, so the diff never rides a job output, which GitHub
 caps at 1 MB. The `code_diff` input remains for a caller that already has a
 diff and no artifact.
 
+`ai-issue-fix.yml` in this repository is the reference copy adopters paste, and
+every step of it calls `scripts/loop-fix.py`, fetched at `LOOP_GATE_REF`: a
+change to the logic is a deliberate change to that file, never a side effect of
+a copy-paste. The fix job holds the provider key and a token that only reads the
+issue; the verify job holds nothing and reads only the repository and the
+artifact; the publish job is the only one that writes.
+
 The gate's own environment is built by name — no `GH_TOKEN`, no `GITHUB_TOKEN`,
 no provider key reaches it — so a test that reads `/proc/$PPID/environ` finds
 nothing. The gate also scrubs a list of names before it runs the test; the
@@ -66,6 +73,72 @@ The review is called explicitly: a pull request opened by `GITHUB_TOKEN` does
 not trigger the `pull_request` event, so a review that guards every other pull
 request would never run on that one.
 
+## The review's verdict — the second gate
+
+The test gate answers "does this patch prove anything?". The review answers a
+different question — "did a reader of the diff find something this repository
+says must not ship?" — and the publish step asks it **before** anything is
+applied or pushed:
+
+```
+publish step
+  1. the receipt says the gate passed        else: refuse, no pull request
+  2. scripts/loop-verdict.py: the review + the policy
+       blocked / missing  → comment on the issue, keep the receipt, no pull request
+       advisory           → comment on the issue, then open the draft
+       clean              → open the draft, silently
+  3. git apply, git push, the draft pull request
+```
+
+The test gate stays first and stays mandatory: a review is not a substitute for
+a test that failed on the old code. The verdict script is fetched at
+`LOOP_GATE_REF`, the way the gate is, and a verdict that cannot be read — a
+crash, or an answer outside the four — is a refusal, not a pass.
+
+| `status` | What it means | What the run does |
+|---|---|---|
+| `blocked` | a finding at or above `review.block_on` | comment on the issue with the counts; no pull request |
+| `advisory` | findings the policy reports but does not block | comment on the issue; the draft opens as before |
+| `clean` | the review found nothing the policy names | the draft opens, nothing is written to the issue |
+| `missing` | no verdict at all — the review did not run, or wrote something unreadable | refused like `blocked`: a review that did not run is not a clean one |
+
+### Default: advisory
+
+`block_on` defaults to `[]`, so out of the box the review reports and does not
+veto. That is on purpose: the review is a model reading a diff, and a model's
+taste is not a test. A repository that has decided which severity must not ship
+writes it down (`block_on: [must_fix]`); until then the loop keeps the
+behaviour it had — the gate proves the patch, and the review is written where
+the person who reads the issue will see it.
+
+`advisory_on` defaults to `[low]`: every severity is reported, because a review
+whose result nobody reads is a review that did not happen. A list is a **floor**,
+not a set of exact matches — `block_on: [high]` blocks on `high` and on
+`critical` — and the two vocabularies are one scale: `critical`/`high`/`medium`/
+`low`, which is what the review reports, and `must_fix`/`should_fix`/
+`nice_to_have`, which is what the loop's own findings use, mean the same rungs.
+Either name works in the file.
+
+`on_diff: false` turns the review off as a gate: it still runs and is still
+reported, and it blocks nothing.
+
+### The receipt
+
+`loop-receipt.json` is one file per run, and it names every commit that ran:
+
+| Field | What it is |
+|---|---|
+| `gate.ref` / `gate.ref_sha` | the ref the gate was fetched at, and the commit it resolves to (`null` when a runner could not look it up — an offline runner is not a refusal) |
+| `review.status` | the four answers above |
+| `review.finding_counts` | severity → count, summed over every review pipeline |
+| `review.max_severity` / `review.ref` | the worst severity found, and the commit the review looked at |
+| `review.block_on` / `review.advisory_on` | the policy the verdict was made with, as it was read |
+
+The verify job uploads its copy as `loop-receipt-<run>-<attempt>` before the
+review runs, so that artifact has no `review` block. The one to read is
+`loop-receipt-final-<run>-<attempt>`, uploaded by the publish job with
+`if: always()`: it carries whatever the verdict patched, refusal included.
+
 ## Where it sits
 
 ```
@@ -75,9 +148,11 @@ request would never run on that one.
 └── ai-issue-fix.yml             ← the fix half:   issue → tested draft PR
 ```
 
-`ai-issue-fix.yml` reads the file at the start of the fix job. A value in the
-file wins over the same setting in a repository variable; a missing file
-changes nothing — the old variables still work.
+`ai-issue-fix.yml` reads the file at the start of the fix job, and
+`scripts/loop-fix.py` reads it again wherever the policy decides something. The
+file lives in the repository, so a fork carries it. A value in the file wins
+over the same setting in a repository variable; a missing file changes nothing
+— the old variables still work, and the review stays advisory.
 
 ## The setup the fix half needs
 
@@ -154,6 +229,19 @@ limits:
   # (lazy-review-daily.yml) still reads LAZY_FIX_MAX_OPEN_PRS when it stops
   # filing, so keep the two in step until the review has a policy reader.
   max_open_prs: 3
+
+# The review of the diff: the second gate. It runs after the fix and before
+# the draft pull request, so it can stop one from opening.
+review:
+  # false reports the review and never blocks on it.
+  on_diff: true
+  # A floor: naming a severity blocks that severity and everything above it.
+  # Empty by default — nothing blocks until this repository says what must not
+  # ship. Either vocabulary works: critical/high/medium/low or
+  # must_fix/should_fix/nice_to_have.
+  block_on: []
+  # What is reported and not blocked. [low] reports every severity.
+  advisory_on: [low]
 
 # What a fix must follow. Written for a model that will edit this code:
 # concrete rules, not adjectives.
