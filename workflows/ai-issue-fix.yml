@@ -524,8 +524,14 @@ jobs:
           if require_test and not test_edited:
               fail('the fix has no test')
 
+          run_env = dict(os.environ)
+          # A self-hosted /tmp is often a small tmpfs: a pnpm install fills
+          # it and dies with ENOSPC while the workspace volume has room. The
+          # runner's own temp lives beside the workspace, so use it.
+          if run_env.get('RUNNER_TEMP'):
+              run_env['TMPDIR'] = run_env['RUNNER_TEMP']
           options = dict(cwd=WORK, shell=True, text=True, capture_output=True, timeout=1800,
-                         env=dict(os.environ))
+                         env=run_env)
           setup = os.environ.get('SETUP_COMMAND', '').strip()
           if setup:
               done = subprocess.run(setup, **options)
