@@ -215,10 +215,35 @@ def load_yaml(path: Path) -> dict:
     return doc
 
 
+def severity_names(value) -> list[str]:
+    """A severity list, in the form the verdict reader reads.
+
+    A single name is a list of one — `block_on: critical` is what a human
+    writes when there is one thing that blocks. Anything else is a policy
+    nobody can read, and a policy nobody can read is an error: treating it as
+    "nothing blocks" would open the pull requests it was meant to stop.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        raise SystemExit(f'::error::{value!r} is not a list of severities')
+    return [str(item).strip().lower() for item in value if str(item).strip()]
+
+
 def policy_values(doc: dict) -> dict:
     """The policy file as the flat set of values the workflow used."""
     tests = doc.get('tests') or {}
     limits = doc.get('limits') or {}
+    review = doc.get('review') or {}
+    # Nothing blocks by default: the first version of the review gate is
+    # advisory, so a repository that has not said what should block keeps the
+    # behaviour it had. Everything is reported, because a review whose result
+    # nobody reads is a review that did not happen.
+    block_on = severity_names(review.get('block_on'))
+    advisory_on = (severity_names(review.get('advisory_on'))
+                   if 'advisory_on' in review else ['low'])
     return {
         'test_command': text_of(tests.get('command')),
         'setup_command': text_of(tests.get('setup')),
@@ -229,6 +254,9 @@ def policy_values(doc: dict) -> dict:
         'max_open_prs': text_of(limits.get('max_open_prs')),
         'repo_context': text_of(doc.get('conventions')),
         'autonomy': text_of(doc.get('autonomy')),
+        'review_block_on': json.dumps(block_on),
+        'review_advisory_on': json.dumps(advisory_on),
+        'review_on_diff': text_of(review.get('on_diff', True)).lower() or 'true',
     }
 
 
@@ -274,6 +302,13 @@ POLICY_DEFAULTS = {
     'test_failure': 'assertion',
     'max_open_prs': '',
     'repo_context': '',
+    # The review gate's own defaults, which are the verdict script's: nothing
+    # blocks, the lowest severity is reported. No repository variable names
+    # these — what blocks a patch is the repository's own decision, written
+    # where it can be reviewed.
+    'review_block_on': '[]',
+    'review_advisory_on': '["low"]',
+    'review_on_diff': 'true',
 }
 
 
@@ -724,6 +759,11 @@ def patch_manifest(finding: dict) -> dict:
         'test_failure': values['test_failure'],
         'issue_number': os.environ.get('ISSUE_NUMBER', ''),
         'branch': branch_for(finding),
+        # The review gate's policy travels with the patch too: the publish
+        # job decides, and it reads the verdict, not the settings page.
+        'review_block_on': values['review_block_on'],
+        'review_advisory_on': values['review_advisory_on'],
+        'review_on_diff': values['review_on_diff'],
     }
 
 
@@ -786,27 +826,58 @@ def patch() -> int:
 # --------------------------------------------------------------- install
 
 
-def fetch_gate() -> int:
+def resolve_ref(ref: str) -> str:
+    """The commit behind a ref, so the receipt can name a commit.
+
+    A tag that moves is not a version: a receipt that names a tag says which
+    name the gate had, not which gate ran. `latest` is a tag by design, so the
+    commit is resolved here and the gate is fetched at that commit.
+    """
+    if re.fullmatch(r'[0-9a-f]{40}', ref):
+        return ref
+    repo = 'https://github.com/agents-market/github-workflows'
+    for name in (f'refs/tags/{ref}', f'refs/heads/{ref}'):
+        done = subprocess.run(['git', 'ls-remote', repo, name],
+                              capture_output=True, text=True)
+        found = {}
+        for line in done.stdout.splitlines():
+            sha, _, found_name = line.partition('\t')
+            if found_name in (name, f'{name}^{{}}') and re.fullmatch(r'[0-9a-f]{40}', sha):
+                found[found_name] = sha
+        # An annotated tag lists itself and the commit it points at; the
+        # commit is the one to fetch and to name.
+        for key in (f'{name}^{{}}', name):
+            if key in found:
+                return found[key]
+    raise SystemExit(f'::error::the gate ref {ref!r} does not name a commit')
+
+
+def fetch_gate() -> str:
     """Fetch the gate at `LOOP_GATE_REF`, the ref the caller trusts.
 
     The gate is a separate file at a separate path so that a change to it is
     a deliberate change and not a side effect of moving the caller. Fetching
     it here keeps the ref in one place: the workflow fetches this script,
     and this script fetches the gate.
+
+    The ref is resolved to a commit once and the gate is fetched at that
+    commit: a tag that moves between the two calls would otherwise make the
+    receipt name a gate that is not the one that ran.
     """
     ref = os.environ.get('LOOP_GATE_REF', 'latest')
+    sha = resolve_ref(ref)
     url = (f'https://raw.githubusercontent.com/agents-market/github-workflows/'
-           f'{ref}/scripts/loop-gate.py')
+           f'{sha}/scripts/loop-gate.py')
     target = GATE_FILE
     target.parent.mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(url) as response:  # noqa: S310 - the ref is pinned by the caller
+    with urllib.request.urlopen(url) as response:  # noqa: S310 - the sha is resolved above
         body = response.read()
     target.write_bytes(body)
     # A script that does not compile is a broken gate, and a broken gate that
     # runs is worse than one that does not.
     compile(body, str(target), 'exec')
-    print(f'gate fetched: {url} -> {target}')
-    return 0
+    print(f'gate fetched: {ref} ({sha}) -> {target}')
+    return sha
 
 
 def package_manager() -> int:
@@ -938,10 +1009,13 @@ def verify() -> int:
     """
     stage = patch_dir()
     manifest = json.loads((stage / 'verify.json').read_text())
-    if not GATE_FILE.is_file():
+    if GATE_FILE.is_file():
+        gate_sha = resolve_ref(os.environ.get('LOOP_GATE_REF', 'latest'))
+    else:
         # The gate is fetched at the ref the caller trusts, and the caller
         # fetches this script at that ref too: one ref, one place.
-        fetch_gate()
+        gate_sha = fetch_gate()
+    gate_ref = os.environ.get('LOOP_GATE_REF', 'latest')
     gate_env = clean_env({
         'RESULT_FILE': str(stage / 'result.json'),
         'FINDING_FILE': str(stage / 'finding.json'),
@@ -966,6 +1040,16 @@ def verify() -> int:
     # the only record of what the gate saw: it is copied out either way.
     if RECEIPT_FILE.is_file():
         shutil.copyfile(RECEIPT_FILE, verified / 'loop-receipt.json')
+        receipt = json.loads((verified / 'loop-receipt.json').read_text())
+        gate = receipt.setdefault('gate', {})
+        gate['ref'] = gate_ref
+        gate['ref_sha'] = gate_sha
+        (verified / 'loop-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
+    # What the gate was told, for the publish job: the policy of the run, and
+    # the commit the gate came from.
+    manifest['gate_ref'] = gate_ref
+    manifest['gate_sha'] = gate_sha
+    (verified / 'verify.json').write_text(json.dumps(manifest, indent=2) + '\n')
     if not passed:
         reason = failure_reason()
         emit_plain('pr_ready', 'false')
@@ -982,6 +1066,83 @@ def verify() -> int:
     return 0
 
 
+def findings_text(raw: str) -> str:
+    """The counts as a sentence — `critical ×1, low ×3` — or `nothing`."""
+    try:
+        counts = json.loads(raw or '{}')
+    except ValueError:
+        counts = {}
+    if not isinstance(counts, dict):
+        counts = {}
+    named = [f'{name} ×{number}' for name, number in sorted(counts.items()) if number]
+    return ', '.join(named) or 'nothing'
+
+
+def say_what_the_review_found(repo: str, issue: str, counts: str) -> None:
+    """Put findings that do not block the patch on the issue.
+
+    A draft pull request has no reviewer, so a finding that is not in the
+    issue is a finding nobody reads. The counts go on the issue.
+    """
+    body = (
+        'The patch passed both gates and the AI review did not stop it, but '
+        'the review did find something:\n\n'
+        f'> the AI review found things that do not block it: {findings_text(counts)}\n\n'
+        'The findings are not in the pull request: a draft has no reviewer yet, and '
+        'the review runs on the diff, not on the pull request. What blocks a patch '
+        'is in `.agentsmarket/loop.yaml` (`review.block_on`).'
+    )
+    subprocess.run(['gh', 'issue', 'comment', issue, '--repo', repo, '--body', body],
+                   check=True)
+
+
+def verdict_failure(blocked: bool, review_result: str, verdict_status: str,
+                    counts: str) -> str:
+    """Why the review did not pass the patch, in the order the checks run."""
+    if blocked:
+        return (f'the AI review found a blocking finding in the patch: '
+                f'{findings_text(counts)}')
+    if review_result != 'success':
+        return 'the AI review did not complete'
+    if verdict_status == 'missing':
+        return 'the AI review produced no verdict, so the patch was not reviewed'
+    return ("the AI review's verdict could not be read, and a verdict that "
+            'cannot be read is not a clean review')
+
+
+def run_verdict(extra: dict, ref: str | None = None) -> dict:
+    """Run the verdict script and read what it wrote to its step outputs.
+
+    The decision is `scripts/loop-verdict.py` — fetched at the same commit as
+    the gate — because it is the one part of the loop a model cannot talk its
+    way past, and it has to be one file, not a copy per caller.
+    """
+    script = Path(os.environ.get('RUNNER_TEMP') or '/tmp') / 'loop-verdict.py'
+    if not script.is_file():
+        ref = ref or os.environ.get('LOOP_GATE_REF', 'latest')
+        subprocess.run([
+            'curl', '-fsSL',
+            f'https://raw.githubusercontent.com/agents-market/github-workflows/{ref}/scripts/loop-verdict.py',
+            '-o', str(script),
+        ], check=True)
+    output = script.with_suffix('.output')
+    output.write_text('')
+    environment = dict(os.environ)
+    environment.update(extra)
+    environment['GITHUB_OUTPUT'] = str(output)
+    done = subprocess.run([sys.executable, str(script)], env=environment)
+    if done.returncode != 0:
+        raise SystemExit(done.returncode)
+    written = {}
+    for line in output.read_text().splitlines():
+        if '=' in line:
+            name, _, value = line.partition('=')
+            written[name] = value
+    for name, value in written.items():
+        emit_plain(name, value)
+    return written
+
+
 # ---------------------------------------------------------------- publish
 #
 # The branch is pushed here, with the token, in a job that runs no model
@@ -996,7 +1157,13 @@ def publish() -> int:
     the gate changed are the files that are committed — the list is the
     gate's, not a guess.
 
-    The receipt is read first. A receipt that says the gate failed is a
+    The review gate decides first. `clean` and `advisory` are the two
+    verdicts that let a patch through; everything else — a blocking finding,
+    a review that produced no verdict, a verdict nobody can read — opens
+    nothing and says which of the ways it was. The review job's exit code is
+    not this: it says the review did not crash, not that the diff is clean.
+
+    The receipt is read next. A receipt that says the gate failed is a
     refusal to publish, not a patch to publish: the artifact is what the
     verify job uploaded, and a job that uploaded it after a failure would
     otherwise push a patch no test ever accepted.
@@ -1007,7 +1174,32 @@ def publish() -> int:
         error(f"the gate did not pass this patch: "
               f"{receipt.get('gate', {}).get('reason') or 'the receipt says no'}")
         return 1
+    manifest = json.loads((verified / 'verify.json').read_text())
     result = json.loads((verified / 'result.json').read_text())
+    # The report names the branch; it is the gate's, and the pull request
+    # that already carries it is what the comment points at.
+    os.environ['BRANCH'] = result['branch']
+
+    review = json.loads(os.environ.get('REVIEW') or '{}')
+    decided = run_verdict({
+        'REVIEW_COUNTS': review.get('review_finding_counts', ''),
+        'REVIEW_MAX_SEVERITY': review.get('review_max_severity', ''),
+        'REVIEW_STATUS': review.get('review_status', 'missing'),
+        'REVIEW_REF': review.get('review_ref', ''),
+        'REVIEW_PIPELINES': review.get('review_pipelines', ''),
+        'REVIEW_BLOCK_ON': manifest['review_block_on'],
+        'REVIEW_ADVISORY_ON': manifest['review_advisory_on'],
+        'REVIEW_ON_DIFF': manifest['review_on_diff'],
+        'GATE_REF': manifest.get('gate_ref', ''),
+        'GATE_SHA': manifest.get('gate_sha', ''),
+        'RECEIPT_FILE': str(verified / 'loop-receipt.json'),
+    }, ref=manifest.get('gate_sha'))
+    status = decided.get('status', 'missing')
+    if status not in ('clean', 'advisory'):
+        return report(why=verdict_failure(
+            status == 'blocked', 'success', status,
+            decided.get('finding_counts', '')))
+
     changed_text = (verified / 'changed.txt').read_text()
     diff = (verified / 'fix.diff').read_text()
     # The gate wrote the diff against the base commit; this job starts from
@@ -1021,13 +1213,17 @@ def publish() -> int:
     CHANGED_FILE.write_text(
         changed_text if changed_text.endswith('\n') else changed_text + '\n')
     RESULT_FILE.write_text(json.dumps(result))
-    os.environ['BRANCH'] = result['branch']
     push()
     # The pull request text is the gate's, not this job's: the gate read the
     # finding and the receipt, and this job has neither.
     os.environ['TITLE'] = result['title']
     os.environ['BODY'] = result['body']
     open_pull_request()
+    # The findings that do not block the patch have no other reader: a draft
+    # has no reviewer, and the review runs on the diff.
+    if status == 'advisory':
+        say_what_the_review_found(os.environ['REPO'], os.environ['ISSUE'],
+                                  decided.get('finding_counts', ''))
     # The `merge` rung of the ladder: a repository that does not allow
     # auto-merge is a configuration, not a failure.
     if os.environ.get('AUTO_MERGE') == 'true' and OPENED_URL:
@@ -1179,28 +1375,39 @@ def merge() -> int:
 # ----------------------------------------------------------------- report
 
 
-def report() -> int:
-    """Tell the issue that the review did not pass."""
+def report(why: str | None = None) -> int:
+    """Tell the issue that the review did not pass.
+
+    Three ways that happens on this path: the review did not complete, its
+    verdict could not be read, or it read it and found something the policy
+    blocks. All of them end the same way — no pull request — and all of them
+    say which one it was.
+    """
     repo = os.environ['REPO']
     issue = os.environ['ISSUE']
     branch = os.environ['BRANCH']
+    if why is None:
+        why = verdict_failure(False, os.environ.get('REVIEW_RESULT', ''), '', '')
     existing = open_pr(repo, branch)
     if existing:
         # The branch was force-pushed before the review ran, so the open pull
         # request now shows this patch without a passing review. Say so; do
         # not delete the branch under it.
         subprocess.run(['gh', 'issue', 'comment', issue, '--repo', repo, '--body',
-                        'The latest patch applied and its tests passed, but the AI review '
-                        f'did not. The open draft pull request now carries that patch: {existing}'],
-                       check=True)
+                        'The latest patch applied and its tests passed, but '
+                        f'{why}. The open draft pull request now carries that patch: '
+                        f'{existing}'], check=True)
     else:
         subprocess.run(['gh', 'issue', 'comment', issue, '--repo', repo, '--body',
-                        'The patch applied and the tests passed, but the AI review did not. '
-                        'No pull request was opened. The run is at '
+                        'The patch applied and the tests passed, but '
+                        f'{why}. No pull request was opened. The run is at '
                         f'{run_url()}.'], check=True)
         # The branch is not attached to a pull request; remove it so a later
-        # run does not trip over a stale one.
-        subprocess.run(['git', 'push', 'origin', '--delete', branch], check=False)
+        # run does not trip over a stale one. The API, not git: this job does
+        # not have the checkout's credentials.
+        subprocess.run(['gh', 'api', '-X', 'DELETE',
+                        f'repos/{repo}/git/refs/heads/{branch}'],
+                       capture_output=True, check=False)
     return 0
 
 

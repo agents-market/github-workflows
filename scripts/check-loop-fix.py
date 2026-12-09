@@ -481,7 +481,9 @@ conventions: |
               and manifest['require_test'] == 'false'
               and manifest['test_failure'] == 'exit'
               and manifest['issue_number'] == '42'
-              and manifest['branch'] == f"agentsmarket/fix-{'f' * 12}",
+              and manifest['branch'] == f"agentsmarket/fix-{'f' * 12}"
+              and manifest['review_block_on'] == '[]'
+              and manifest['review_advisory_on'] == '["low"]',
               json.dumps(manifest))
 
     @case('the answer is read through the box the CLI draws')
@@ -681,6 +683,204 @@ conventions: |
               done.stdout + done.stderr)
         check('  nothing is pushed',
               not (tmp / '.git').exists(), 'a repository was created')
+
+    @case('the review block is read, and nothing blocks by default')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        root.mkdir()
+        values = loop_fix.resolved_policy(root=root)
+        check('a repository with no review block blocks nothing',
+              values['review_block_on'] == '[]'
+              and values['review_advisory_on'] == '["low"]'
+              and values['review_on_diff'] == 'true', str(values))
+        policy_file(root, """
+review:
+  on_diff: false
+  block_on: [critical, must_fix]
+  advisory_on: should_fix
+""")
+        values = loop_fix.resolved_policy(root=root)
+        check('the review block names what blocks and what is only reported',
+              values['review_block_on'] == '["critical", "must_fix"]'
+              and values['review_advisory_on'] == '["should_fix"]'
+              and values['review_on_diff'] == 'false', str(values))
+        check('  a commit is already resolved, a name is not the answer',
+              loop_fix.resolve_ref('a' * 40) == 'a' * 40,
+              loop_fix.resolve_ref('a' * 40))
+        policy_file(root, 'review:\n  block_on: {high: true}\n')
+        try:
+            loop_fix.policy(root=root)
+            raised = False
+        except SystemExit:
+            raised = True
+        check('  a block_on that is not a list is an error, not a default', raised)
+
+    @case('an annotated tag resolves to the commit it points at')
+    def _(tmp: Path) -> None:
+        bin_dir = tmp / 'bin'
+        bin_dir.mkdir()
+        (bin_dir / 'git').write_text(
+            '#!/bin/sh\n'
+            'printf "%s\\trefs/tags/latest\\n" "' + 'a' * 40 + '"\n'
+            'printf "%s\\trefs/tags/latest^{}\\n" "' + 'b' * 40 + '"\n')
+        (bin_dir / 'git').chmod(0o755)
+        saved = os.environ['PATH']
+        os.environ['PATH'] = f'{bin_dir}:{saved}'
+        try:
+            sha = loop_fix.resolve_ref('latest')
+        finally:
+            os.environ['PATH'] = saved
+        check('an annotated tag resolves to the commit it points at',
+              sha == 'b' * 40, sha)
+
+    @case('the ways a review does not pass say which one it was')
+    def _(tmp: Path) -> None:
+        blocked = loop_fix.verdict_failure(True, 'success', 'blocked', '{"critical": 2}')
+        crashed = loop_fix.verdict_failure(False, 'failure', '', '')
+        missing = loop_fix.verdict_failure(False, 'success', 'missing', '')
+        unread = loop_fix.verdict_failure(False, 'success', 'whatever', '')
+        check('the ways a review does not pass say which one it was',
+              'blocking finding' in blocked and 'critical ×2' in blocked
+              and 'did not complete' in crashed
+              and 'no verdict' in missing
+              and 'could not be read' in unread,
+              ' | '.join((blocked, crashed, missing, unread)))
+
+    @case('the verdict reader is run with the review and the policy')
+    def _(tmp: Path) -> None:
+        runner = tmp / 'runner'
+        runner.mkdir()
+        (runner / 'loop-verdict.py').write_bytes(
+            Path(__file__).with_name('loop-verdict.py').read_bytes())
+        receipt = tmp / 'receipt.json'
+        receipt.write_text(json.dumps({'schema': 1, 'gate': {'result': 'pass'}}))
+        output = tmp / 'out'
+        output.write_text('')
+        saved = {name: os.environ.get(name)
+                 for name in ('RUNNER_TEMP', 'GITHUB_OUTPUT', 'LOOP_GATE_REF')}
+        try:
+            os.environ.update({'RUNNER_TEMP': str(runner),
+                               'GITHUB_OUTPUT': str(output),
+                               'LOOP_GATE_REF': 'latest'})
+            written = loop_fix.run_verdict({
+                'REVIEW_COUNTS': '{"high": 2}',
+                'REVIEW_STATUS': 'passed',
+                'REVIEW_REF': 'a' * 40,
+                'REVIEW_PIPELINES': '[]',
+                'REVIEW_BLOCK_ON': '["high"]',
+                'REVIEW_ADVISORY_ON': '["low"]',
+                'REVIEW_ON_DIFF': 'true',
+                'GATE_REF': 'latest',
+                'GATE_SHA': 'b' * 40,
+                'RECEIPT_FILE': str(receipt),
+            })
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        check('the verdict reader is run with the review and the policy',
+              written.get('status') == 'blocked'
+              and written.get('blocked') == 'true', str(written))
+        patched = json.loads(receipt.read_text())
+        check('  the receipt records the review and the gate commit',
+              patched['review']['status'] == 'blocked'
+              and patched['review']['block_on'] == ['high']
+              and patched['gate']['ref_sha'] == 'b' * 40, str(patched))
+        check('  the decision reaches the step outputs',
+              'status=blocked' in output.read_text(), output.read_text())
+
+    @case('only a clean or advisory verdict opens the draft')
+    def _(tmp: Path) -> None:
+        verified = tmp / 'verified'
+        verified.mkdir()
+        (verified / 'result.json').write_text(json.dumps({
+            'title': 'fix: a title', 'body': 'Closes #7\n', 'branch': 'agentsmarket/fix-x',
+            'diff': '', 'files': ['a.ts'],
+        }))
+        (verified / 'changed.txt').write_text('a.ts\n')
+        (verified / 'fix.diff').write_text(
+            'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n'
+            '@@ -1 +1 @@\n-old\n+new\n')
+        (verified / 'loop-receipt.json').write_text(json.dumps({
+            'schema': 1, 'gate': {'result': 'pass'},
+        }))
+        (verified / 'verify.json').write_text(json.dumps({
+            'review_block_on': '["high"]',
+            'review_advisory_on': '["low"]',
+            'review_on_diff': 'true',
+            'gate_ref': 'latest',
+            'gate_sha': 'b' * 40,
+        }))
+        (tmp / 'a.ts').write_text('old\n')
+
+        calls = []
+
+        def stub(name, result=None):
+            def fn(*args, **kwargs):
+                calls.append((name, kwargs.get('why')))
+                return result
+            return fn
+
+        original = (loop_fix.run_verdict, loop_fix.push, loop_fix.open_pull_request,
+                    loop_fix.merge, loop_fix.report, loop_fix.say_what_the_review_found,
+                    loop_fix.RESULT_FILE, loop_fix.CHANGED_FILE)
+        saved_env = {name: os.environ.get(name)
+                     for name in ('VERIFIED_DIR', 'REVIEW', 'REPO', 'ISSUE', 'AUTO_MERGE')}
+        directory = os.getcwd()
+        decided = {}
+        try:
+            loop_fix.push = stub('push')
+            loop_fix.open_pull_request = stub('open')
+            loop_fix.merge = stub('merge')
+            loop_fix.report = stub('report')
+            loop_fix.say_what_the_review_found = stub('advisory')
+            loop_fix.RESULT_FILE = tmp / 'result.json'
+            loop_fix.CHANGED_FILE = tmp / 'changed.txt'
+            loop_fix.run_verdict = lambda extra, ref=None: {'status': decided['status'],
+                                                             'finding_counts': '{"critical": 1}'}
+            os.environ.update({'VERIFIED_DIR': str(verified), 'REVIEW': '{}',
+                               'REPO': 'example/repo', 'ISSUE': '7', 'AUTO_MERGE': ''})
+            os.chdir(tmp)
+
+            outcomes = {}
+            for status in ('clean', 'advisory', 'blocked', 'missing', 'unreadable'):
+                calls.clear()
+                decided['status'] = status
+                (tmp / 'a.ts').write_text('old\n')
+                loop_fix.publish()
+                outcomes[status] = list(calls)
+        finally:
+            os.chdir(directory)
+            (loop_fix.run_verdict, loop_fix.push, loop_fix.open_pull_request,
+             loop_fix.merge, loop_fix.report,
+             loop_fix.say_what_the_review_found,
+             loop_fix.RESULT_FILE, loop_fix.CHANGED_FILE) = original
+            for name, value in saved_env.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+
+        check('a clean verdict opens the draft and says nothing more',
+              outcomes['clean'] == [('push', None), ('open', None)],
+              str(outcomes['clean']))
+        check('an advisory verdict opens it and writes the findings on the issue',
+              outcomes['advisory'] == [('push', None), ('open', None), ('advisory', None)],
+              str(outcomes['advisory']))
+        check('a blocking verdict opens nothing and names the finding',
+              [name for name, _ in outcomes['blocked']] == ['report']
+              and 'blocking finding' in (outcomes['blocked'][0][1] or ''),
+              str(outcomes['blocked']))
+        check('a missing verdict opens nothing',
+              [name for name, _ in outcomes['missing']] == ['report']
+              and 'no verdict' in (outcomes['missing'][0][1] or ''),
+              str(outcomes['missing']))
+        check('a verdict nobody can read opens nothing either',
+              [name for name, _ in outcomes['unreadable']] == ['report']
+              and 'could not be read' in (outcomes['unreadable'][0][1] or ''),
+              str(outcomes['unreadable']))
 
     for name, fn in cases:
         with tempfile.TemporaryDirectory() as directory:

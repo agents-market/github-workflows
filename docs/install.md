@@ -28,7 +28,7 @@ The ladder, one rung per step:
   `LAZY_FIX_MODEL=<model>`; the same loop then runs on any model it routes.
 - Tests that are fast enough to run twice. The gate runs the suite on the patch
   and again on the old code; a 20-minute suite is a 40-minute fix.
-- The CLI, for the policy step: `npm i -g @agentsmarket/cli@0.33.0`, then
+- The CLI, for the policy step: `npm i -g @agentsmarket/cli@0.34.0`, then
   `agentsmarket init` once. `init` mints an identity and a key on the machine;
   it holds no money and is only what the CLI uses to install a pipeline.
   The workflows mint their own throwaway identity — you do not copy yours into
@@ -109,9 +109,11 @@ human can read it.
 - **Merge without being asked.** `autonomy: patch` is the default; `merge`
   needs the repository to allow auto-merge, and branch protection still decides.
 - **Push to a branch a human owns.** The branch is `agentsmarket/fix-<finding>`.
-- **Open a pull request when its own review fails to run.** A crashed review is
-  treated as no review. The review's findings are written to the run summary;
-  they do not veto the patch yet — the **test gate** is what proves it.
+- **Open a pull request when its own review fails to run, or says no.** A
+  crashed review is treated as no review. A finding at or above
+  `review.block_on` in `.agentsmarket/loop.yaml` opens nothing either — the
+  gate is the repository's own policy, and nothing blocks until it names what
+  should. What is left is the **test gate**, which proves the patch.
 - **Fix a finding with no test**, unless `tests.require_test: false`.
 - **Know why the test passes.** If the new test is green on the old code too,
   the gate refuses with `the test passes on the old code too — it guards
