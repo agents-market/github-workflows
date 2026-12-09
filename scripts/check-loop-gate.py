@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""What the gate does, checked against throwaway repositories.
+
+    python3 scripts/check-loop-gate.py
+
+`scripts/loop-gate.py` is the half of the loop that decides whether a model's
+patch may become a draft pull request. It is the one place a model cannot
+argue with, so every rule it claims to enforce is checked here, including the
+cases where it must say no:
+
+  * a test that passes on the old code;
+  * a patch that only touches tests, imports or comments;
+  * an `old_snippet` that occurs twice, or a path outside the repository;
+  * a file the model was not shown;
+  * a patch that edits the policy or a workflow;
+  * a test that fails on the old code because it cannot import, not because
+    an assertion ran.
+
+The last one is the reason this file exists. A `ModuleNotFoundError` is a red
+run, and the old gate accepted it; the test never executed, so the failure
+proved nothing about behaviour.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+GATE = Path(__file__).with_name('loop-gate.py')
+TEST_COMMAND = "python3 -m unittest discover -s tests -p 'test_*.py'"
+
+BASE_CALC = """\
+def add(a, b):
+    return a + b
+
+
+def discount(price):
+    return price
+"""
+
+BASE_TEST = """\
+import unittest
+
+from calc import add
+
+
+class CalcTest(unittest.TestCase):
+    def test_add(self):
+        self.assertEqual(add(2, 3), 5)
+"""
+
+NEW_TEST = """\
+import unittest
+
+from calc import discount
+
+
+class DiscountTest(unittest.TestCase):
+    def test_discount(self):
+        self.assertEqual(discount(100), 90)
+"""
+
+FINDING = {
+    'id': 'f' * 12,
+    'path': 'calc.py',
+    'severity': 'must_fix',
+    'title': 'discount does not apply the discount',
+    'what': 'discount returns the price unchanged',
+    'problem': 'a 10% discount is not applied',
+}
+
+failures = 0
+
+
+def check(name: str, ok: bool, detail: str = '') -> None:
+    global failures
+    if ok:
+        print(f'ok   {name}')
+    else:
+        failures += 1
+        print(f'FAIL {name}{f" — {detail}" if detail else ""}')
+
+
+def git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ['git', '-c', 'user.email=check@example.com', '-c', 'user.name=check', *args],
+        cwd=repo, check=True, capture_output=True, text=True,
+    )
+
+
+def make_repo(tmp: Path, calc: str = BASE_CALC, extra: dict[str, str] | None = None) -> Path:
+    repo = tmp / 'repo'
+    (repo / 'tests').mkdir(parents=True)
+    (repo / 'calc.py').write_text(calc)
+    (repo / 'tests' / 'test_calc.py').write_text(BASE_TEST)
+    for rel, text in (extra or {}).items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    git(repo, 'init', '-q')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'base')
+    return repo
+
+
+def result(edits, test_path=None, test_content=None, confidence=0.9,
+           is_real=True, fixable=True):
+    return {
+        'analysis': {
+            'is_real': is_real,
+            'fixable': fixable,
+            'explanation': 'checked by the fixture',
+        },
+        'fix': {
+            'confidence': confidence,
+            'explanation': 'the smallest patch',
+            'edits': edits,
+            'test_path': test_path,
+            'test_content': test_content,
+        },
+    }
+
+
+def run_gate(repo: Path, payload: dict, *, finding=None, inputs=None,
+             test_command=TEST_COMMAND, test_failure='assertion',
+             min_confidence='0.5', require_test='true'):
+    tmp = repo.parent
+    result_file = tmp / 'result.json'
+    finding_file = tmp / 'finding.json'
+    inputs_file = tmp / 'inputs.json'
+    failure_file = tmp / 'failure.json'
+    receipt_file = tmp / 'receipt.json'
+    output_file = tmp / 'gh_output'
+    result_file.write_text(json.dumps(payload))
+    finding_file.write_text(json.dumps(finding or FINDING))
+    inputs_file.write_text(json.dumps(inputs or {
+        'source_files': {'calc.py': BASE_CALC, 'tests/test_calc.py': BASE_TEST},
+    }))
+    env = dict(os.environ)
+    env.update({
+        'GITHUB_WORKSPACE': str(repo),
+        'GITHUB_OUTPUT': str(output_file),
+        'RESULT_FILE': str(result_file),
+        'FINDING_FILE': str(finding_file),
+        'INPUTS_FILE': str(inputs_file),
+        'FAILURE_FILE': str(failure_file),
+        'RECEIPT_FILE': str(receipt_file),
+        'TEST_COMMAND': test_command,
+        'SETUP_COMMAND': '',
+        'TEST_GLOB': r'(^|/)tests?/',
+        'WORKING_DIR': '.',
+        'REQUIRE_TEST': require_test,
+        'MIN_CONFIDENCE': min_confidence,
+        'TEST_FAILURE': test_failure,
+        'ISSUE_NUMBER': '1',
+        'GITHUB_REPOSITORY': 'example/repo',
+        'GITHUB_RUN_ID': '1',
+        'GITHUB_SHA': '0' * 40,
+    })
+    done = subprocess.run([sys.executable, str(GATE)], cwd=repo, env=env,
+                          capture_output=True, text=True)
+    return done, failure_file, receipt_file, output_file
+
+
+def reason(failure_file: Path) -> str:
+    try:
+        return json.loads(failure_file.read_text())['reason']
+    except (OSError, ValueError, KeyError):
+        return ''
+
+
+def main() -> int:
+    cases = []
+
+    def case(name):
+        def register(fn):
+            cases.append((name, fn))
+            return fn
+        return register
+
+    @case('accepts a patch whose test fails on the old code')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        done, _, receipt, output = run_gate(repo, result(
+            [{'file': 'calc.py', 'old_snippet': 'return price',
+              'new_snippet': 'return price * 0.9'}],
+            test_path='tests/test_discount.py', test_content=NEW_TEST,
+        ))
+        check('accepts a patch whose test fails on the old code',
+              done.returncode == 0, done.stdout + done.stderr)
+        check('  the workflow is told to open the draft',
+              'pr_ready<<AGENTSMARKET_EOF\ntrue' in output.read_text())
+        data = json.loads(receipt.read_text())
+        check('  the receipt says pass', data['gate']['result'] == 'pass')
+        check('  the receipt names the red class',
+              data['gate']['red'] == {'exit': 1, 'class': 'assertion'},
+              json.dumps(data['gate']['red']))
+        check('  the receipt carries a patch hash', bool(data['patch']['sha256']))
+
+    @case('refuses a test that passes on the old code')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        payload = result(
+            [{'file': 'calc.py',
+              'old_snippet': 'def discount(price):\n    return price',
+              'new_snippet': 'def discount(amount):\n    return amount'}],
+            test_path='tests/test_discount.py',
+            test_content=NEW_TEST.replace('90', '100'),
+        )
+        done, failure, receipt, _ = run_gate(repo, payload)
+        check('refuses a test that passes on the old code',
+              done.returncode != 0 and 'guards nothing' in reason(failure),
+              reason(failure))
+        check('  the receipt says fail',
+              json.loads(receipt.read_text())['gate']['result'] == 'fail')
+
+    @case('refuses a patch that only edits tests')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        done, failure, _, _ = run_gate(repo, result(
+            [{'file': 'tests/test_calc.py',
+              'old_snippet': 'class CalcTest(unittest.TestCase):',
+              'new_snippet': 'class CalcTest(unittest.TestCase):\n    def test_extra(self):\n        self.assertTrue(True)'}],
+        ))
+        check('refuses a patch that only edits tests',
+              done.returncode != 0 and 'every edit is in a test file' in reason(failure),
+              reason(failure))
+
+    @case('refuses a patch that only adds imports')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        done, failure, _, _ = run_gate(repo, result(
+            [{'file': 'calc.py', 'old_snippet': 'def add(a, b):',
+              'new_snippet': 'import os\n\n\ndef add(a, b):'}],
+            test_path='tests/test_discount.py',
+            test_content=NEW_TEST.replace('90', '100'),
+        ))
+        check('refuses a patch that only adds imports',
+              done.returncode != 0 and 'only imports' in reason(failure),
+              reason(failure))
+
+    @case('refuses an old_snippet that occurs twice')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp, calc=BASE_CALC + '\n\ndef tax(price):\n    return price\n')
+        done, failure, _, _ = run_gate(repo, result(
+            [{'file': 'calc.py', 'old_snippet': 'return price',
+              'new_snippet': 'return price * 0.9'}],
+            test_path='tests/test_discount.py', test_content=NEW_TEST,
+        ))
+        check('refuses an old_snippet that occurs twice',
+              done.returncode != 0 and 'occurs 2 times' in reason(failure),
+              reason(failure))
+
+    @case('refuses a path outside the repository')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        done, failure, _, _ = run_gate(repo, result(
+            [{'file': '../outside.py', 'old_snippet': 'x',
+              'new_snippet': 'y'}],
+            test_path='tests/test_discount.py', test_content=NEW_TEST,
+        ))
+        check('refuses a path outside the repository',
+              done.returncode != 0 and 'escapes the repository' in reason(failure),
+              reason(failure))
+
+    @case('refuses a file the model was not shown')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp, extra={'other.py': 'value = 1\n'})
+        done, failure, _, _ = run_gate(repo, result(
+            [{'file': 'other.py', 'old_snippet': 'value = 1',
+              'new_snippet': 'value = 2'}],
+            test_path='tests/test_discount.py', test_content=NEW_TEST,
+        ))
+        check('refuses a file the model was not shown',
+              done.returncode != 0 and 'was not shown' in reason(failure),
+              reason(failure))
+
+    @case('refuses a patch that edits the policy')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp, extra={
+            '.agentsmarket/loop.yaml': 'tests:\n  command: true\n',
+        })
+        done, failure, _, _ = run_gate(repo, result(
+            [{'file': '.agentsmarket/loop.yaml', 'old_snippet': 'command: true',
+              'new_snippet': 'command: false'}],
+            test_path='tests/test_discount.py', test_content=NEW_TEST,
+        ))
+        check('refuses a patch that edits the policy',
+              done.returncode != 0 and 'policy or a workflow' in reason(failure),
+              reason(failure))
+
+    @case('refuses a test that cannot import on the old code')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        payload = result(
+            [{'file': 'calc.py', 'old_snippet': 'def add(a, b):',
+              'new_snippet': 'def discount_v2(price):\n    return price * 0.9\n\n\ndef add(a, b):'}],
+            test_path='tests/test_discount.py',
+            test_content=NEW_TEST.replace('from calc import discount',
+                                          'from calc import discount_v2 as discount'),
+        )
+        done, failure, receipt, _ = run_gate(repo, payload)
+        text = reason(failure)
+        check('refuses a test that cannot import on the old code',
+              done.returncode != 0 and 'not an assertion' in text,
+              text)
+        check('  the receipt names the build class',
+              json.loads(receipt.read_text())['gate']['red']['class'] == 'build')
+
+    @case('refuses a red run it cannot classify')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp, extra={'check.sh': 'grep -q "price \\* 0.9" calc.py\n'})
+        done, failure, _, _ = run_gate(
+            repo,
+            result(
+                [{'file': 'calc.py', 'old_snippet': 'return price',
+                  'new_snippet': 'return price * 0.9'}],
+                test_path='tests/test_discount.py', test_content='# no runner here\n',
+            ),
+            test_command='sh check.sh',
+        )
+        check('refuses a red run it cannot classify',
+              done.returncode != 0 and 'not an assertion' in reason(failure),
+              reason(failure))
+
+    @case('accepts a red run when the repository opts out')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp, extra={'check.sh': 'grep -q "price \\* 0.9" calc.py\n'})
+        done, _, receipt, _ = run_gate(
+            repo,
+            result(
+                [{'file': 'calc.py', 'old_snippet': 'return price',
+                  'new_snippet': 'return price * 0.9'}],
+                test_path='tests/test_discount.py', test_content='# no runner here\n',
+            ),
+            test_command='sh check.sh', test_failure='exit',
+        )
+        check('accepts a red run when the repository opts out',
+              done.returncode == 0, done.stdout + done.stderr)
+        check('  the receipt still names the class it could not read',
+              json.loads(receipt.read_text())['gate']['red']['class'] == 'unknown')
+
+    @case('refuses a low-confidence fix')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        done, failure, _, _ = run_gate(repo, result(
+            [{'file': 'calc.py', 'old_snippet': 'return price',
+              'new_snippet': 'return price * 0.9'}],
+            test_path='tests/test_discount.py', test_content=NEW_TEST,
+            confidence=0.4,
+        ))
+        check('refuses a low-confidence fix',
+              done.returncode != 0 and 'below' in reason(failure),
+              reason(failure))
+
+    @case('refuses a finding the model says is not real')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        done, failure, _, _ = run_gate(repo, result(
+            [{'file': 'calc.py', 'old_snippet': 'return price',
+              'new_snippet': 'return price * 0.9'}],
+            test_path='tests/test_discount.py', test_content=NEW_TEST,
+            is_real=False,
+        ))
+        check('refuses a finding the model says is not real',
+              done.returncode != 0 and 'not real' in reason(failure),
+              reason(failure))
+
+    @case('refuses a fix with no test')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        done, failure, _, _ = run_gate(repo, result(
+            [{'file': 'calc.py', 'old_snippet': 'return price',
+              'new_snippet': 'return price * 0.9'}],
+        ))
+        check('refuses a fix with no test',
+              done.returncode != 0 and 'has no test' in reason(failure),
+              reason(failure))
+
+    for name, fn in cases:
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                fn(Path(directory))
+            except Exception as error:  # a broken fixture is a failure, not a crash
+                check(name, False, f'{type(error).__name__}: {error}')
+
+    print(f'\n{len(cases)} cases, {failures} failures')
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

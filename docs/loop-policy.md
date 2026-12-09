@@ -46,6 +46,11 @@ tests:
   glob: '\.(test|spec)\.'
   # false lets a documentation-only fix through without a test.
   require_test: true
+  # How the gate reads a red run on the old code. `assertion` (default)
+  # refuses a failure that is only an import, syntax or collection error:
+  # the test never ran, so it proves nothing. `exit` trusts the exit code,
+  # for a test command that prints nothing; it is weaker.
+  failure: assertion
 
 limits:
   # The ceiling on open fix pull requests; 0 = no ceiling. The review half

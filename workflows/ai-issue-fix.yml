@@ -24,6 +24,7 @@
 #
 #   secret  MINIMAX_API_KEY        the provider key when LAZY_FIX_PROVIDER=minimax
 #   secret  OPENROUTER_API_KEY     the provider key when LAZY_FIX_PROVIDER=openrouter
+#   secret  OPENCODE_API_KEY       the provider key when LAZY_FIX_PROVIDER=opencode
 #   variable LAZY_FIX_TEST_COMMAND how to run the tests, e.g. `npm test`
 #
 # Or write `.agentsmarket/loop.yaml` — `lazy-init` produces one — and let the
@@ -47,7 +48,11 @@
 #                          wins when it is true. `autonomy: merge` in
 #                          loop.yaml does the same, and is the file'd form.
 #   LAZY_FIX_REPO_CONTEXT  what the project is and the conventions to follow
-#   LAZY_FIX_PROVIDER      `minimax` (default) or `openrouter`
+#   LAZY_FIX_PROVIDER      `minimax` (default), `openrouter` or `opencode`.
+#                          `opencode` is the Go gateway (/inference/go), so a
+#                          Go plan is what it bills — the cheapest of the three
+#                          on an open-weight model, and the one whose limits a
+#                          plan already paid for.
 #   LAZY_FIX_MODEL         a model the provider serves. `MiniMax-M3` by
 #                          default; with openrouter any id it routes,
 #                          e.g. `anthropic/claude-3.5-sonnet`
@@ -92,6 +97,10 @@ concurrency:
 env:
   AGENTSMARKET_CLI_VERSION: ${{ vars.AGENTSMARKET_CLI_VERSION || '0.33.0' }}
   LAZY_FIX_VERSION: '0.1.3'
+  # The gate is fetched from the repository that owns it, at the ref that
+  # passed the consumer smoke test. Pin a SHA in a fork that cannot take a
+  # moving ref.
+  LOOP_GATE_REF: latest
   PROVIDER: ${{ vars.LAZY_FIX_PROVIDER || 'minimax' }}
   MODEL: ${{ vars.LAZY_FIX_MODEL || 'MiniMax-M3' }}
   TEST_COMMAND: ${{ vars.LAZY_FIX_TEST_COMMAND }}
@@ -123,6 +132,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          # The test the gate runs is code the model wrote. It must not find a
+          # token in .git/config; the one step that pushes sets its own URL.
+          persist-credentials: false
 
       # `.agentsmarket/loop.yaml` is the policy of the loop: it lives in the
       # repository, so a fork carries it, and CI is not decided by settings
@@ -171,6 +183,7 @@ jobs:
                   'working_directory': text(tests.get('working_directory')),
                   'test_glob': text(tests.get('glob')),
                   'require_test': text(tests.get('require_test', True)),
+                  'test_failure': text(tests.get('failure')),
                   'max_open_prs': text(limits.get('max_open_prs')),
                   'repo_context': text(doc.get('conventions')),
                   'autonomy': autonomy,
@@ -461,308 +474,35 @@ jobs:
           print('source files sent:', ', '.join(files))
           PY
 
-      # The applier is code and it lives here, in one place: the model writes
-      # snippets, never a diff, and every rule the patch has to obey is
-      # checked before a branch exists.
-      - name: Write the applier
+      # The gate is code and it lives in one place: `scripts/loop-gate.py` in
+      # agents-market/github-workflows, fetched at a ref that passed the
+      # consumer smoke test. The model writes snippets, never a diff; every
+      # rule the patch has to obey is checked before a branch exists.
+      - name: Fetch the gate
         if: steps.finding.outputs.skip != 'true' && steps.ceiling.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          cat > "$RUNNER_TEMP/apply.py" <<'PY'
-          import difflib
-          import json
-          import os
-          import re
-          import subprocess
-          import sys
-          from pathlib import Path
+          curl -fsSL "https://raw.githubusercontent.com/agents-market/github-workflows/${LOOP_GATE_REF}/scripts/loop-gate.py" \
+            -o "$RUNNER_TEMP/loop-gate.py"
+          python3 -m py_compile "$RUNNER_TEMP/loop-gate.py"
 
-          ROOT = Path(os.environ['GITHUB_WORKSPACE']).resolve()
-          WORK = (ROOT / (os.environ.get('WORKING_DIR') or '.')).resolve()
-          finding = json.loads(Path('/tmp/finding.json').read_text())
-          text = Path(os.environ['RESULT_FILE']).read_text(errors='replace')
-          min_confidence = float(os.environ.get('MIN_CONFIDENCE') or 0.5)
-          require_test = (os.environ.get('REQUIRE_TEST') or 'true') == 'true'
-          applied, created = [], []
-
-          def revert():
-              for rel in applied:
-                  subprocess.run(['git', '-C', str(ROOT), 'checkout', '--', rel], check=False)
-              for rel in created:
-                  (ROOT / rel).unlink(missing_ok=True)
-
-          def fail(reason, detail=''):
-              revert()
-              Path('/tmp/last-failure.json').write_text(json.dumps({'reason': reason, 'detail': detail[:4000]}))
-              print(f'::warning::{reason}')
-              # The reason is one line and the detail is why it was true: a
-              # run that says only 'the setup command failed' cannot be
-              # debugged from the issue, and the log is the only place the
-              # command's own output survives.
-              if detail:
-                  print(detail[-4000:])
-              sys.exit(1)
-
-          def emit(name, value):
-              with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-                  f.write(f'{name}<<AGENTSMARKET_EOF\n{value}\nAGENTSMARKET_EOF\n')
-
-          def last_answer(raw):
-              clean = re.sub(r'\x1b\[[0-9;]*m', '', raw)
-              clean = re.sub(r'(?m)^\s*│ ?', '', clean)
-              decoder, found, i = json.JSONDecoder(), None, 0
-              while True:
-                  j = clean.find('{', i)
-                  if j < 0:
-                      return found
-                  try:
-                      obj, i = decoder.raw_decode(clean, j)
-                  except Exception:
-                      i = j + 1
-                      continue
-                  if isinstance(obj, dict) and 'analysis' in obj and 'fix' in obj:
-                      found = obj
-
-          answer = last_answer(text)
-          if not answer:
-              fail('the pipeline returned no patch')
-          analysis, fix = answer.get('analysis') or {}, answer.get('fix') or {}
-          if not analysis.get('is_real'):
-              fail('the finding is not real in the current checkout', analysis.get('explanation', ''))
-          if not analysis.get('fixable'):
-              fail('the finding is not mechanically fixable', analysis.get('explanation', ''))
-          if float(fix.get('confidence') or 0) < min_confidence:
-              fail(f"the fix confidence {fix.get('confidence')} is below {min_confidence}")
-          edits = fix.get('edits') or []
-          if not edits:
-              fail('the patch has no edits')
-
-          def clean_rel(value):
-              rel = str(value or '').replace('\\', '/').strip()
-              while rel.startswith('./'):
-                  rel = rel[2:]
-              return rel.lstrip('/')
-
-          # Which file a fix belongs in is a judgement call, and every rule
-          # that named one file rejected a correct patch: #419 is quoted from
-          # inputs.ts, its analysis says inputs.ts, and its fix is to drop two
-          # defaults in action.yml. Three rejections, three different guesses.
-          #
-          # What the applier can honestly require is smaller: every edited
-          # file must be one the model was *shown* (a path it invented is a
-          # patch nobody can review), and at least one edit must be outside a
-          # test (a test-only patch changes no behaviour). Whether the patch
-          # answers the finding is what the review and the human are for.
-          source_rel = clean_rel(finding.get('path'))
-          try:
-              sent = set(json.loads(Path('/tmp/lazy-fix-inputs.json').read_text())['source_files'])
-          except (OSError, ValueError, KeyError):
-              sent = set()
-          spans, changed_lines = [], []
-          original = {}
-          by_file = {}
-          for edit in edits:
-              rel = clean_rel(edit.get('file'))
-              if not rel or '..' in Path(rel).parts:
-                  fail(f'edit path escapes the repository: {rel}')
-              if sent and rel not in sent:
-                  fail(f'edit file was not shown to the model: {rel}')
-              by_file.setdefault(rel, []).append(edit)
-          for rel, file_edits in by_file.items():
-              path = (ROOT / rel).resolve()
-              if ROOT not in path.parents or not path.is_file():
-                  fail(f'edit file is not in the checkout: {rel}')
-              content = path.read_text()
-              original[rel] = content
-              planned = []
-              for edit in file_edits:
-                  old = edit.get('old_snippet') or ''
-                  new = edit.get('new_snippet') or ''
-                  if not old.strip():
-                      fail(f'{rel}: empty old_snippet')
-                  count = content.count(old)
-                  if count != 1:
-                      fail(f'{rel}: old_snippet occurs {count} times, not once')
-                  index = content.index(old)
-                  # The line numbers are computed against the original file:
-                  # an edit above the analyzed line shifts it, and a check
-                  # against the shifted number would reject a correct patch.
-                  start = content[:index].count('\n') + 1
-                  end = start + old.count('\n')
-                  planned.append((index, index + len(old), old, new, start, end))
-                  for line in difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm=''):
-                      if line.startswith(('+++', '---')):
-                          continue
-                      if line.startswith(('+', '-')):
-                          changed_lines.append(line[1:])
-              planned.sort()
-              for first, second in zip(planned, planned[1:]):
-                  if first[1] > second[0]:
-                      fail(f'{rel}: two edits overlap')
-              updated = content
-              for index, end_index, old, new, _, _ in reversed(planned):
-                  updated = updated[:index] + new + updated[end_index:]
-              path.write_text(updated)
-              applied.append(rel)
-              spans.extend((rel, start, end) for _, _, _, _, start, end in planned)
-
-          test_re = r'\.(test|spec)\.[cm]?[jt]sx?$'
-          if not any(not re.search(test_re, rel) for rel, _, _ in spans):
-              fail('every edit is in a test file — the patch changes no behaviour')
-          meaningful = [line.strip() for line in changed_lines if line.strip()]
-          if meaningful and all(
-              line.startswith(('import ', '//', '/*', '*', '*/')) for line in meaningful
-          ):
-              fail('the patch changes only imports, comments or blank lines')
-
-          test_rel = clean_rel(fix.get('test_path'))
-          test_body = fix.get('test_content') or ''
-          test_edited = any(
-              re.search(r'\.(test|spec)\.[cm]?[jt]sx?$', rel) for rel, _, _ in spans
-          )
-          if test_rel and test_body and not (ROOT / test_rel).exists():
-              try:
-                  allowed = re.search(os.environ.get('TEST_GLOB') or r'(^|/)tests?/|(^|/)__tests__/', test_rel)
-              except re.error as error:
-                  fail(f'LAZY_FIX_TEST_GLOB is not a regular expression: {error}')
-              if not allowed:
-                  fail(f'the new test {test_rel} is outside the test glob and would never run')
-              path = ROOT / test_rel
-              path.parent.mkdir(parents=True, exist_ok=True)
-              path.write_text(test_body if test_body.endswith('\n') else test_body + '\n')
-              created.append(test_rel)
-              test_edited = True
-          if require_test and not test_edited:
-              # An existing path is the common mistake: the natural home for
-              # the test is the file that already tests this function. The
-              # caller will not replace a whole test file (the model may drop
-              # tests it did not mean to), so name the mistake instead of
-              # reporting "no test" and spending the second attempt blind.
-              if test_rel and test_body and (ROOT / test_rel).exists():
-                  fail(
-                      f'the test_path {test_rel} already exists — add the test inside it with an edit, or write a new file',
-                      json.dumps({
-                          'files': sorted(by_file),
-                          'test_path': test_rel,
-                          'test_content_chars': len(test_body),
-                          'require_test': require_test,
-                      }),
-                  )
-              fail(
-                  'the fix has no test',
-                  json.dumps({
-                      'files': sorted(by_file),
-                      'test_path': test_rel,
-                      'test_content_chars': len(test_body),
-                      'require_test': require_test,
-                  }),
-              )
-
-          run_env = dict(os.environ)
-          # A self-hosted /tmp is often a small tmpfs: a pnpm install fills
-          # it and dies with ENOSPC while the workspace volume has room. The
-          # runner's own temp lives beside the workspace, so use it.
-          if run_env.get('RUNNER_TEMP'):
-              run_env['TMPDIR'] = run_env['RUNNER_TEMP']
-          # The provider key is this workflow's, not the repository's. A test
-          # that asserts "no provider key is configured" fails when ours
-          # leaks in, and a test suite has no business reading it at all.
-          for leaked in ('MINIMAX_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY',
-                         'OPENROUTER_API_KEY', 'REPLICATE_API_TOKEN'):
-              run_env.pop(leaked, None)
-          options = dict(cwd=WORK, shell=True, text=True, capture_output=True, timeout=1800,
-                         env=run_env)
-          setup = os.environ.get('SETUP_COMMAND', '').strip()
-          if setup:
-              done = subprocess.run(setup, **options)
-              if done.returncode != 0:
-                  fail('the setup command failed', (done.stdout + done.stderr)[-4000:])
-          tests = subprocess.run(os.environ['TEST_COMMAND'], **options)
-          if tests.returncode != 0:
-              fail('the tests fail on the patch', (tests.stdout + tests.stderr)[-4000:])
-          # The pipeline is told to write a test that fails before the fix and
-          # passes after. Only the caller can check the first half: run the
-          # suite again with the non-test edits undone and the test edits kept.
-          # A test that asserts what the old code already does is green either
-          # way, and the gate that makes a model's confidence cheap guards
-          # nothing. #443 was exactly that: action.yml's defaults were removed,
-          # and the test set INPUT_PROVIDER itself, so it never read them.
-          if test_edited:
-              reverted = {}
-              for rel in applied:
-                  if re.search(test_re, rel):
-                      continue
-                  path = (ROOT / rel).resolve()
-                  reverted[rel] = path.read_text()
-                  path.write_text(original[rel])
-              try:
-                  # The first setup ran on the patched tree, so a build in it
-                  # produced artifacts from the fix. Run it again on the old
-                  # tree; the project's setup must be idempotent.
-                  if setup:
-                      done = subprocess.run(setup, **options)
-                      if done.returncode != 0:
-                          fail('the setup command fails on the old code',
-                               (done.stdout + done.stderr)[-4000:])
-                  before = subprocess.run(os.environ['TEST_COMMAND'], **options)
-              finally:
-                  for rel, text in reverted.items():
-                      (ROOT / rel).write_text(text)
-              if before.returncode == 0:
-                  fail(
-                      'the test passes on the old code too — it guards nothing',
-                      (before.stdout + before.stderr)[-4000:],
-                  )
-
-          for rel in created:
-              subprocess.run(['git', '-C', str(ROOT), 'add', '-N', '--', rel], check=False)
-          diff = subprocess.run(['git', '-C', str(ROOT), 'diff', '--no-color'],
-                                capture_output=True, text=True).stdout
-          Path('/tmp/changed.txt').write_text('\n'.join(dict.fromkeys(applied + created)) + '\n')
-          Path('/tmp/fix.diff').write_text(diff)
-
-          title = f"fix: {finding.get('title', 'a review finding')}"[:72]
-          body = '\n'.join([
-              f"Closes #{os.environ['ISSUE_NUMBER']}",
-              '',
-              '## What the review found',
-              f"{finding.get('what', '')}",
-              f"{finding.get('problem', '')}".strip(),
-              '',
-              '## The fix',
-              fix.get('explanation', ''),
-              '',
-              '## Tests',
-              f"`{os.environ['TEST_COMMAND']}` passed on the patch.",
-              '',
-              f"<!-- agentsmarket-fix-issue:{os.environ['ISSUE_NUMBER']} -->",
-          ])
-          Path('/tmp/result.json').write_text(json.dumps({
-              'title': title,
-              'body': body,
-              'branch': f"agentsmarket/fix-{finding['id'][:12]}",
-              'diff': diff,
-              'files': sorted(set(applied + created)),
-          }))
-          emit('pr_ready', 'true')
-          emit('diff', diff)
-          print(f"::notice::the patch applies and the tests pass: {', '.join(sorted(set(applied + created)))}")
-          PY
 
       - name: Try the fix
         id: apply
         if: steps.finding.outputs.skip != 'true' && steps.ceiling.outputs.skip != 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
           TEST_COMMAND: ${{ steps.policy.outputs.test_command || env.TEST_COMMAND }}
           SETUP_COMMAND: ${{ steps.policy.outputs.setup_command || env.SETUP_COMMAND }}
           TEST_GLOB: ${{ steps.policy.outputs.test_glob || env.TEST_GLOB }}
+          TEST_FAILURE: ${{ steps.policy.outputs.test_failure || 'assertion' }}
           WORKING_DIR: ${{ steps.policy.outputs.working_directory || env.WORKING_DIR }}
           REQUIRE_TEST: ${{ steps.policy.outputs.require_test || env.REQUIRE_TEST }}
           MIN_CONFIDENCE: '0.5'
+          RECEIPT_FILE: ${{ runner.temp }}/loop-receipt.json
         run: |
           set -euo pipefail
           for attempt in 1 2; do
@@ -771,7 +511,7 @@ jobs:
                  --file "${{ steps.install.outputs.path }}" \
                  --no-color \
                  --inputs "$(cat /tmp/lazy-fix-inputs.json)" > "$RUNNER_TEMP/fix-$attempt.out" 2> "$RUNNER_TEMP/fix-$attempt.err"; then
-              if RESULT_FILE="$RUNNER_TEMP/fix-$attempt.out" python3 "$RUNNER_TEMP/apply.py"; then
+              if RESULT_FILE="$RUNNER_TEMP/fix-$attempt.out" python3 "$RUNNER_TEMP/loop-gate.py"; then
                 echo "::endgroup::"
                 exit 0
               fi
@@ -786,6 +526,17 @@ jobs:
             echo "reason=$REASON"
           } >> "$GITHUB_OUTPUT"
           echo "::notice::$REASON"
+
+      # The receipt is the measurement: one JSON per run, with the red class,
+      # the green exit, the patch hash and the policy. It survives the log.
+      - name: Keep the gate receipt
+        if: always() && steps.finding.outputs.skip != 'true' && steps.ceiling.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: loop-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/loop-receipt.json
+          if-no-files-found: ignore
+          retention-days: 90
 
       - name: Write the pull request text
         id: meta
@@ -806,6 +557,8 @@ jobs:
         if: steps.apply.outputs.pr_ready == 'true'
         env:
           BRANCH: ${{ steps.meta.outputs.branch }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -816,6 +569,10 @@ jobs:
           # The branch is ours — named after the finding — so a re-run replaces
           # it. The fetch gives the lease the remote state to compare against;
           # without it the lease is satisfied by a branch that moved.
+          #
+          # The token is set here, after the tests, because the test is code
+          # the model wrote and .git/config is readable from it.
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
           git fetch -q origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" || true
           git push --force-with-lease origin "HEAD:$BRANCH"
 
@@ -854,9 +611,10 @@ jobs:
     needs: fix
     if: needs.fix.outputs.pr_ready == 'true'
     # A pull request opened by GITHUB_TOKEN does not trigger `pull_request`,
-    # so the canonical review is called explicitly with the diff. Pin the
-    # reusable workflow with a commit SHA if you need the review not to move.
-    uses: agents-market/github-workflows/.github/workflows/ai-review.yml@latest
+    # so the canonical review is called explicitly with the diff. Pinned by
+    # SHA: `latest` is a moving ref, and the review runs the caller's diff
+    # with the caller's key. Bump the SHA when the review is meant to change.
+    uses: agents-market/github-workflows/.github/workflows/ai-review.yml@a47a4000899006b130d4e546edaf9326952fca82
     with:
       code_diff: ${{ needs.fix.outputs.diff }}
     secrets:

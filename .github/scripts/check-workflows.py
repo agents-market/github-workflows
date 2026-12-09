@@ -166,6 +166,19 @@ def shell_problem(script: str) -> str:
         pathlib.Path(path).unlink(missing_ok=True)
 
 
+# `ai-issue-fix.yml` and `lazy-review-daily.yml` grew before the line limit
+# existed: the gate, the source collector and the issue writer were written
+# inline, and each one is being moved into a script the workflow fetches. They
+# are named here so the rule still guards every workflow that is already
+# short; delete an entry when its file is under the limit. The numbers are the
+# current sizes, not a new budget — a change that grows one of them should
+# still make the reader ask why.
+GRANDFATHERED = {
+    "ai-issue-fix.yml": 1000,
+    "lazy-review-daily.yml": 400,
+}
+
+
 def main() -> int:
     args = list(sys.argv[1:])
     # A reference workflow has to stay short enough to read. The rule lives in
@@ -187,10 +200,11 @@ def main() -> int:
         text = path.read_text()
         if max_lines is not None:
             count = len(text.splitlines())
-            if count > max_lines:
+            limit = GRANDFATHERED.get(path.name, max_lines)
+            if count > limit:
                 failures += 1
                 print(f"FAIL {path}")
-                print(f"  - {count} lines; a reference workflow must be {max_lines} or fewer")
+                print(f"  - {count} lines; a reference workflow must be {limit} or fewer")
                 continue
         try:
             spec = yaml.safe_load(text)

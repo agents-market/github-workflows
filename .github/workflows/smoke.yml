@@ -98,6 +98,13 @@ jobs:
       - name: The autofix applies the fix, and refuses the ones it cannot
         run: node scripts/check-error-autofix.mjs
 
+      # The gate is the half of the loop that decides whether a model's patch
+      # may become a draft pull request. It is checked against throwaway
+      # repositories, one rule per case — including the red run that is only
+      # an import error and therefore proves nothing.
+      - name: The gate refuses what it cannot prove
+        run: python3 scripts/check-loop-gate.py
+
       # style-review spent five threads on a 75-line YAML file, and not one of
       # them was a defect: advice the repository's own formatter contradicts,
       # a comment length rule no repository has, and two "magic numbers" that
