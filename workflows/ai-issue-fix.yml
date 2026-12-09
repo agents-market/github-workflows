@@ -195,6 +195,7 @@ jobs:
           REPO: ${{ github.repository }}
           ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
           MAX: ${{ env.MAX_OPEN_PRS }}
+          EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
           if [ -z "$TEST_COMMAND" ]; then
@@ -210,7 +211,10 @@ jobs:
           DUPLICATE=$(gh pr list --repo "$REPO" --state open --json number,body \
             --jq "[.[] | select(.body | contains(\"Closes #$ISSUE\"))] | length")
           echo "open fix PRs: $OPEN (ceiling $MAX); existing fix for #$ISSUE: $DUPLICATE"
-          if [ "$DUPLICATE" -gt 0 ]; then
+          # A manual dispatch is the operator asking for a replacement: the
+          # branch is force-pushed and the publish step edits the open pull
+          # request. Only a second automatic run is a duplicate.
+          if [ "$DUPLICATE" -gt 0 ] && [ "$EVENT" != "workflow_dispatch" ]; then
             echo "::notice::A fix for this issue is already open."
             echo 'skip=true' >> "$GITHUB_OUTPUT"
           elif [ "$MAX" -gt 0 ] && [ "$OPEN" -ge "$MAX" ]; then
