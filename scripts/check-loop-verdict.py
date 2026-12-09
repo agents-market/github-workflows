@@ -4,21 +4,19 @@
     python3 scripts/check-loop-verdict.py
 
 The loop has a second gate: the review of the diff. It reads what the review
-found — how many findings of which severity, against which commit — and the
-code that produces that answer lives in a workflow file, where nothing runs it
-until GitHub does:
+found — how many findings of which severity, against which commit — and two
+pieces of code turn that into an answer:
 
   * `.github/workflows/ai-review.yml` writes one verdict per pipeline and
-    merges them into one;
-  * `workflows/ai-issue-fix.yml` applies the repository's policy to it.
-
-So this file takes the python out of the workflow, runs it against fixtures,
-and says what it decided. A logic error in a heredoc is otherwise invisible
-until a real review runs, and a real review costs a model call.
+    merges them into one. The code lives in a workflow file, so this file
+    takes the python out of it and runs it against fixtures: nothing else
+    would run it until GitHub does, and a real review costs a model call.
+  * `scripts/loop-verdict.py` applies the repository's policy to the merged
+    counts and patches the receipt.
 
 The check also holds the contract between the two files: a caller that reads
-an output the reusable workflow does not declare gets an empty string, and an
-empty string reads as "the review found nothing".
+an output the reusable workflow does not declare gets an empty string, and
+an empty string reads as "the review found nothing".
 """
 from __future__ import annotations
 
@@ -78,17 +76,24 @@ def step_script(path: Path, name: str) -> str:
     return textwrap.dedent(match.group(1))
 
 
-def run(script: str, env: dict[str, str]) -> tuple[int, str, dict[str, str]]:
-    """Run the extracted script and read what it wrote to GITHUB_OUTPUT."""
+def run(script, env: dict[str, str]) -> tuple[int, str, dict[str, str]]:
+    """Run a script and read what it wrote to GITHUB_OUTPUT.
+
+    `script` is a path or the source of a script: the python that lives in a
+    workflow file is run from here, exactly as the runner runs it.
+    """
     with tempfile.TemporaryDirectory() as directory:
         output = Path(directory) / 'output'
         output.touch()
         environment = dict(os.environ)
         environment.update(env)
         environment['GITHUB_OUTPUT'] = str(output)
+        if isinstance(script, Path):
+            command, source = [sys.executable, str(script)], None
+        else:
+            command, source = [sys.executable, '-'], script
         done = subprocess.run(
-            [sys.executable, '-'],
-            input=script, env=environment, capture_output=True, text=True,
+            command, input=source, env=environment, capture_output=True, text=True,
         )
         written = {}
         for line in output.read_text().splitlines():
@@ -117,7 +122,11 @@ def main() -> int:
           f"{expected} vs {[entry['slug'] for entry in matrix]}")
 
     def verdicts(**files) -> tuple[int, str, dict[str, str]]:
-        """Run the aggregation over the given verdicts."""
+        """Run the aggregation over the given verdicts.
+
+        The file name is the name the pipeline wrote it under: the
+        aggregation checks that the two agree.
+        """
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory) / 'verdicts'
             folder.mkdir()
@@ -147,13 +156,13 @@ def main() -> int:
 
     # Two pipelines, one of them critical. The counts are merged — a caller
     # that reads only one pipeline's counts reads half the review.
-    code, out, written = verdicts(
-        **{'review-verdict-audit': verdict(audit, status='failed', max_severity='critical',
-                                           failed_count=1,
-                                           finding_counts={'critical': 1, 'high': 0, 'medium': 2, 'low': 0}),
-           'review-verdict-style': verdict(style, max_severity='medium',
-                                           finding_counts={'critical': 0, 'high': 0, 'medium': 1, 'low': 3})},
-    )
+    code, out, written = verdicts(**{
+        f'verdict-{audit}': verdict(audit, status='failed', max_severity='critical',
+                                    failed_count=1,
+                                    finding_counts={'critical': 1, 'high': 0, 'medium': 2, 'low': 0}),
+        f'verdict-{style}': verdict(style, max_severity='medium',
+                                    finding_counts={'critical': 0, 'high': 0, 'medium': 1, 'low': 3}),
+    })
     check('merges the verdicts of every pipeline', code == 0, out)
     check('  the status is the worst of the pipelines', written.get('status') == 'failed',
           written.get('status', ''))
@@ -172,9 +181,9 @@ def main() -> int:
     # action's `fail_on` decides whether the *job* is red, not whether the
     # caller may block a patch on it.
     code, out, written = verdicts(**{
-        'review-verdict-audit': verdict(audit, max_severity='medium',
-                                        finding_counts={'critical': 0, 'high': 0, 'medium': 1, 'low': 0}),
-        'review-verdict-style': verdict(style),
+        f'verdict-{audit}': verdict(audit, max_severity='medium',
+                                    finding_counts={'critical': 0, 'high': 0, 'medium': 1, 'low': 0}),
+        f'verdict-{style}': verdict(style),
     })
     check('a finding below the action threshold is still counted',
           json.loads(written.get('finding_counts') or '{}').get('medium') == 1,
@@ -185,82 +194,91 @@ def main() -> int:
     # No verdict at all. "The review did not run" is not "the review found
     # nothing", and a caller that cannot tell them apart gates on noise.
     code, out, written = verdicts()
-    check('a review that produced no verdict says missing',
-          written.get('status') == 'missing', written.get('status', ''))
-    check('  and reports no findings', written.get('finding_counts') == '{}',
-          written.get('finding_counts', ''))
+    check('a review that produced no verdict fails the run', code != 0, out)
+    check('  and says missing', written.get('status') == 'missing',
+          written.get('status', ''))
 
     # One pipeline did not report. The review did not complete, and nobody
     # knows what the missing half would have said.
-    code, out, written = verdicts(**{'review-verdict-style': verdict(style)})
-    check('a pipeline that did not report says missing',
-          code == 0 and written.get('status') == 'missing',
-          f'{code} {written.get("status", "")}')
+    code, out, written = verdicts(**{f'verdict-{style}': verdict(style)})
+    check('a pipeline that did not report fails the run', code != 0, out)
+    check('  and says missing', written.get('status') == 'missing',
+          written.get('status', ''))
 
     # A verdict from a pipeline this run did not ask for is not a verdict
     # about this diff.
     code, out, written = verdicts(**{
-        'review-verdict-audit': verdict(audit),
-        'review-verdict-style': verdict(style),
-        'review-verdict-other': verdict('some-other-pipeline'),
+        f'verdict-{audit}': verdict(audit),
+        f'verdict-{style}': verdict(style),
+        'verdict-some-other-pipeline': verdict('some-other-pipeline'),
     })
     check('a verdict from a pipeline that was not asked for fails the run',
           code != 0, out)
 
+    # A verdict in a file named for another pipeline: the name says who wrote
+    # it, and the two have to agree.
+    code, out, written = verdicts(**{
+        f'verdict-{audit}': verdict(audit),
+        f'verdict-{style}': verdict(style),
+        f'verdict-{audit}-copy': verdict(style),
+    })
+    check('a verdict in a file named for another pipeline fails the run',
+          code != 0, out)
+
     # A verdict about another commit is not a verdict about this one.
     code, out, written = verdicts(**{
-        'review-verdict-audit': verdict(audit),
-        'review-verdict-style': verdict(style, ref='d' * 40),
+        f'verdict-{audit}': verdict(audit),
+        f'verdict-{style}': verdict(style, ref='d' * 40),
     })
     check('a verdict about another commit fails the run', code != 0, out)
 
     # A status nobody can read is not a pass. Treating it as one is how a
     # broken review turns into a green gate.
     code, out, written = verdicts(**{
-        'review-verdict-audit': verdict(audit),
-        'review-verdict-style': verdict(style, status='unknown'),
+        f'verdict-{audit}': verdict(audit),
+        f'verdict-{style}': verdict(style, status='unknown'),
     })
     check('a status that is not passed or failed fails the run', code != 0, out)
 
     # A count that is not a count.
     code, out, written = verdicts(**{
-        'review-verdict-audit': verdict(audit),
-        'review-verdict-style': verdict(style, finding_counts={'critical': -1}),
+        f'verdict-{audit}': verdict(audit),
+        f'verdict-{style}': verdict(style, finding_counts={'critical': -1}),
     })
     check('a count that is not a count fails the run', code != 0, out)
 
     # A severity the review does not report.
     code, out, written = verdicts(**{
-        'review-verdict-audit': verdict(audit),
-        'review-verdict-style': verdict(style, finding_counts={'catastrophic': 1}),
+        f'verdict-{audit}': verdict(audit),
+        f'verdict-{style}': verdict(style, finding_counts={'catastrophic': 1}),
     })
     check('a severity the review does not report fails the run', code != 0, out)
-
-    # The same pipeline twice: one of them is not the verdict.
-    code, out, written = verdicts(**{
-        'review-verdict-audit': verdict(audit),
-        'review-verdict-style': verdict(style),
-        'review-verdict-style-again': verdict(style, max_severity='critical'),
-    })
-    check('the same pipeline reported twice fails the run', code != 0, out)
 
     # A verdict that contradicts itself: it says "passed" and counts a
     # critical finding. A caller that reads the status would take it at face
     # value.
     code, out, written = verdicts(**{
-        'review-verdict-audit': verdict(audit, finding_counts={'critical': 1}),
-        'review-verdict-style': verdict(style),
+        f'verdict-{audit}': verdict(audit, finding_counts={'critical': 1}),
+        f'verdict-{style}': verdict(style),
     })
     check('a verdict that contradicts its counts fails the run', code != 0, out)
+
+    # A severity that does not match the counts.
+    code, out, written = verdicts(**{
+        f'verdict-{audit}': verdict(audit, max_severity='high',
+                                    finding_counts={'critical': 0, 'high': 0, 'medium': 1, 'low': 0}),
+        f'verdict-{style}': verdict(style),
+    })
+    check('a severity that does not match the counts fails the run', code != 0, out)
 
     # A verdict from a previous attempt of this run. The re-run writes its own
     # artifacts into the same run, so the old ones are still there.
     code, out, written = verdicts(**{
-        'review-verdict-audit': verdict(audit, attempt='1'),
-        'review-verdict-style': verdict(style),
+        f'verdict-{audit}': verdict(audit, attempt='1'),
+        f'verdict-{style}': verdict(style),
     })
-    check('a verdict from another attempt is not this attempt\'s answer',
-          code == 0 and written.get('status') == 'missing',
+    check("a verdict from another attempt is not this attempt's answer",
+          code != 0 and written.get('status') == 'missing',
           f'{code} {written.get("status", "")}')
 
     # The step that writes a verdict writes nothing that cannot be read.

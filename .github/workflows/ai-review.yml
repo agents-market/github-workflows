@@ -443,16 +443,17 @@ jobs:
       # do not finish together — so the two pipelines cannot both be read from
       # the outputs. The artifact is what the verdict job reads.
       #
-      # The upload is not exempt: a verdict that was written and not uploaded
-      # is a review that did not happen, and the caller has to be able to tell
-      # that from a review that found nothing.
+      # The upload is not exempt, and it does not tolerate a missing file: a
+      # verdict that was written and not uploaded is a review that did not
+      # happen, and the caller has to be able to tell that from a review that
+      # found nothing.
       - name: Upload the verdict
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: review-verdict-${{ matrix.pipeline.slug }}
           path: ${{ runner.temp }}/verdict-${{ matrix.pipeline.slug }}.json
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 30
 
       # The exemption above is only safe if it is not silent. On a push there is no
@@ -831,6 +832,11 @@ jobs:
     name: The verdict of the review
     needs: review
     if: always()
+    # The same exemption the review job above has, and for the same reason: a
+    # push to main must not be repainted by a flaky model, and an advisory
+    # run is not a gate. Everywhere else the aggregation failing is the
+    # point — a review that did not complete must not read as a clean one.
+    continue-on-error: ${{ inputs.advisory == 'true' || github.event_name == 'push' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -895,6 +901,12 @@ jobs:
               if slug not in expected:
                   problems.append(f'{name}: the pipeline {slug!r} is not one this run asked for')
                   continue
+              if name != f'verdict-{slug}.json':
+                  # The file name says which pipeline wrote it. A verdict that
+                  # says one thing and is named another is a substituted
+                  # artifact.
+                  problems.append(f'{name}: the file is named for another pipeline')
+                  continue
               if verdict.get('attempt') != expected_attempt:
                   # Another attempt of this run wrote it. It is not this
                   # attempt's answer, and the pipeline it belongs to is
@@ -933,6 +945,10 @@ jobs:
                   continue
               if verdict.get('failed_count') != critical:
                   problems.append(f'{name}: it counted {verdict.get("failed_count")!r} blocking finding(s) and {critical} critical one(s)')
+                  continue
+              worst = max((s for s in SEVERITIES if counts.get(s)), key=RANK.get, default='')
+              if (verdict.get('max_severity') or '') != worst:
+                  problems.append(f'{name}: it says the severity is {verdict.get("max_severity")!r} and counted {json.dumps(counts, sort_keys=True)}')
                   continue
               verdicts[slug] = verdict
 
@@ -978,4 +994,9 @@ jobs:
                   for v in verdicts.values()
               ]) + '\n')
           print(f"verdict: {status} — {json.dumps(counts, sort_keys=True)} — worst rank {worst}")
+          if missing:
+              # A pipeline that did not report is a review that did not
+              # complete. The job fails: a caller that reads the exit code
+              # must not read "missing" as "nothing found".
+              sys.exit(f"::error::the pipeline(s) {', '.join(missing)} did not report a verdict")
           PY
