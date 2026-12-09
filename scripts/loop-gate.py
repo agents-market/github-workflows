@@ -11,13 +11,15 @@ part a model cannot talk its way past:
   * the patch changes behaviour, not only tests, imports or comments;
   * the test runs on the patched tree and passes;
   * the test fails on the old tree — and fails because an assertion ran,
-    not because the test could not be imported.
+    not because the test could not be imported or the old code crashed.
 
 The last rule is the one that is easy to fake. A test that does
 `from module import new_function` fails on the old tree with
 `ModuleNotFoundError`; the old code never ran, so the failure proves nothing
-about behaviour. `classify_red` refuses that failure unless the repository
-explicitly opts out with `tests.failure: exit`.
+about behaviour. A test that fixes a crash fails with the crash's own
+`ValueError`: the test stopped there and never checked the fixed result.
+`classify_red` tells these apart (`build`, `runtime`) and refuses both unless
+the repository explicitly opts out with `tests.failure: exit`.
 
 Nothing here calls a model or the network. The caller passes the pipeline's
 answer, the finding, the files the model saw, and the test command; the gate
@@ -81,6 +83,17 @@ BUILD_MARKERS = (
     'ERROR collecting', 'errors during collection', 'cannot import name',
     'build failed', '[build failed]', 'could not compile',
 )
+
+# A crash is not an assertion: the test ran, the old code raised, and the
+# result the fix is about was never checked. Line-anchored so an exception
+# name quoted inside an assertion message does not count, and `AssertionError`
+# is excluded because that one is the assertion. Build markers are checked
+# first, so a `ModuleNotFoundError` or a `SyntaxError` stays `build`.
+# A false refusal costs a retry; a false acceptance opens a pull request that
+# proves nothing, so the match is deliberately broad.
+RUNTIME_MARKER = re.compile(
+    r'(?m)^\s*(?:E\s+)?[\w.]*(?<!Assertion)(?:Error|Exception):'
+)
 ASSERTION_MARKERS = (
     'AssertionError', 'Assertion failed', 'assert.', 'assert(',
     'expect(', 'toBe', 'toEqual', 'toStrictEqual', 'FAILED', 'FAIL:',
@@ -136,12 +149,16 @@ def classify_red(output: str) -> str:
     """Why did the test fail on the old tree?
 
     `build` is an import, syntax, collection or compile failure: the test
-    never ran, so the failure says nothing about behaviour. `assertion` is a
-    test that ran and failed on what it asserted. `unknown` is a failure this
-    gate cannot read, and it is refused rather than trusted.
+    never ran, so the failure says nothing about behaviour. `runtime` is the
+    old code raising inside the test: it ran, but the test stopped at the
+    crash and never asserted the fix. `assertion` is a test that ran and
+    failed on what it asserted. `unknown` is a failure this gate cannot read,
+    and it is refused rather than trusted.
     """
     if any(marker in output for marker in BUILD_MARKERS):
         return 'build'
+    if RUNTIME_MARKER.search(output):
+        return 'runtime'
     if any(marker in output for marker in ASSERTION_MARKERS):
         return 'assertion'
     return 'unknown'
@@ -349,9 +366,15 @@ def main() -> int:
                  output[-4000:])
         red_class = receipt['gate']['red']['class']
         if TEST_FAILURE == 'assertion' and red_class != 'assertion':
+            # "the old code never ran" is only true of a build failure: a
+            # `runtime` red ran the old code and stopped on its exception.
+            why = (
+                'the old code never ran' if red_class == 'build'
+                else 'the test stopped at the error instead of asserting the fix'
+            )
             fail(
                 f'the test fails on the old code with a {red_class} error, not an assertion — '
-                'the old code never ran, so the failure proves nothing',
+                f'{why}, so the failure proves nothing',
                 output[-4000:],
             )
 

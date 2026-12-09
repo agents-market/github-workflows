@@ -13,12 +13,13 @@ cases where it must say no:
   * an `old_snippet` that occurs twice, or a path outside the repository;
   * a file the model was not shown;
   * a patch that edits the policy or a workflow;
-  * a test that fails on the old code because it cannot import, not because
-    an assertion ran.
+  * a test that fails on the old code because it cannot import or because the
+    old code crashed, not because an assertion ran.
 
 The last one is the reason this file exists. A `ModuleNotFoundError` is a red
 run, and the old gate accepted it; the test never executed, so the failure
-proved nothing about behaviour.
+proved nothing about behaviour. A crash is refused for the same reason: the
+test stopped at the exception and never asserted the fix.
 """
 from __future__ import annotations
 
@@ -61,6 +62,17 @@ from calc import discount
 class DiscountTest(unittest.TestCase):
     def test_discount(self):
         self.assertEqual(discount(100), 90)
+"""
+
+# The old code does not return a wrong price, it raises: the red run is the
+# crash, not an assertion the test made about the fix.
+BASE_CRASH = """\
+def add(a, b):
+    return a + b
+
+
+def discount(price):
+    raise ValueError('discount is not implemented yet')
 """
 
 FINDING = {
@@ -309,6 +321,40 @@ def main() -> int:
               text)
         check('  the receipt names the build class',
               json.loads(receipt.read_text())['gate']['red']['class'] == 'build')
+
+    @case('refuses a crash on the old code — a crash is not an assertion')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp, calc=BASE_CRASH)
+        payload = result(
+            [{'file': 'calc.py',
+              'old_snippet': "raise ValueError('discount is not implemented yet')",
+              'new_snippet': 'return price * 0.9'}],
+            test_path='tests/test_discount.py', test_content=NEW_TEST,
+        )
+        done, failure, receipt, _ = run_gate(repo, payload)
+        text = reason(failure)
+        check('refuses a crash on the old code — a crash is not an assertion',
+              done.returncode != 0 and 'not an assertion' in text, text)
+        check('  the receipt names the runtime class',
+              json.loads(receipt.read_text())['gate']['red']['class'] == 'runtime')
+
+    @case('accepts a crash when the repository opts out with failure: exit')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp, calc=BASE_CRASH)
+        done, _, receipt, _ = run_gate(
+            repo,
+            result(
+                [{'file': 'calc.py',
+                  'old_snippet': "raise ValueError('discount is not implemented yet')",
+                  'new_snippet': 'return price * 0.9'}],
+                test_path='tests/test_discount.py', test_content=NEW_TEST,
+            ),
+            test_failure='exit',
+        )
+        check('accepts a crash when the repository opts out with failure: exit',
+              done.returncode == 0, done.stdout + done.stderr)
+        check('  the receipt still names the runtime class',
+              json.loads(receipt.read_text())['gate']['red']['class'] == 'runtime')
 
     @case('refuses a red run it cannot classify')
     def _(tmp: Path) -> None:

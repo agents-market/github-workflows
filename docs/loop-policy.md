@@ -47,9 +47,11 @@ tests:
   # false lets a documentation-only fix through without a test.
   require_test: true
   # How the gate reads a red run on the old code. `assertion` (default)
-  # refuses a failure that is only an import, syntax or collection error:
-  # the test never ran, so it proves nothing. `exit` trusts the exit code,
-  # for a test command that prints nothing; it is weaker.
+  # accepts only a test that ran and failed on what it asserted: an import,
+  # syntax or collection error is refused because the test never ran, and a
+  # crash is refused because the test stopped before it asserted the fix.
+  # `exit` trusts the exit code, for a test command that prints nothing; it
+  # is weaker — it also accepts a test that cannot import.
   failure: assertion
 
 limits:
@@ -64,6 +66,46 @@ conventions: |
   TypeScript monorepo (pnpm workspaces); vitest. A fix follows the file it
   edits: same imports, same assertion style, no new dependency.
 ```
+
+## A crash is not a proof
+
+The gate accepts one red: a test that ran and failed on what it asserted.
+Everything else is refused, and a crash is refused for the same reason an
+import error is — the fixed result was never checked.
+
+| `gate.red.class` | what the old code did | accepted by default |
+|---|---|---|
+| `assertion` | ran; the test failed on its assertion | yes |
+| `build` | never ran: import, syntax, collection or compile error | no |
+| `runtime` | raised inside the test; the test stopped at the crash | no |
+| `unknown` | a failure the gate cannot read | no |
+
+There is no accepted `runtime` class, and that is the decision this file
+records for #91: accepting one would admit any test that touches the crashing
+path, whether or not it checks what the fix returns.
+
+A test that fixes a crash therefore has two ways through:
+
+1. **Assert in a form the old code can fail.** Catch what the old code raises
+   and turn it into an assertion:
+
+   ```python
+   try:
+       self.assertEqual(discount(100), 90)
+   except ValueError:
+       self.fail('discount raised instead of returning a price')
+   ```
+
+   The red is now an `AssertionError`, which is what the gate reads.
+
+2. **Set `tests.failure: exit`** in `.agentsmarket/loop.yaml`. The gate then
+   trusts the exit code, and a crashing test passes. This is weaker on
+   purpose: an import error exits non-zero too, so the same setting also
+   accepts a test that never ran. Use it for a test command whose output
+   cannot be read, not as a way around a crash.
+
+`exit` does not change the classification: the receipt still records `runtime`
+or `build` in `gate.red.class`, so a reviewer can see what the red actually was.
 
 ## What it does not hold
 
