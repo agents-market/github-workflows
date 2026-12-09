@@ -22,8 +22,10 @@ The ladder, one rung per step:
   from a Node one.
 - A test command that the fix can run: `pnpm test`, `pytest -q`, `go test ./...`.
   The gate depends on it, so it has to be the command you already trust.
-- A provider key. `MINIMAX_API_KEY` is what the reference install uses; any
-  provider the pipelines support works.
+- A provider key. MiniMax (`MINIMAX_API_KEY`) is the reference and the one we run
+  end to end. OpenRouter (`OPENROUTER_API_KEY`) is wired for both halves: set
+  `LAZY_REVIEW_MODEL=openrouter/<model>`, `LAZY_FIX_PROVIDER=openrouter` and
+  `LAZY_FIX_MODEL=<model>`; the same loop then runs on any model it routes.
 - Tests that are fast enough to run twice. The gate runs the suite on the patch
   and again on the old code; a 20-minute suite is a 40-minute fix.
 - The CLI, for the policy step: `npm i -g @agentsmarket/cli@0.33.0`, then
