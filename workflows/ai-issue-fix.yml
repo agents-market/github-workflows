@@ -453,6 +453,7 @@ jobs:
           except (OSError, ValueError, KeyError):
               sent = set()
           spans, changed_lines = [], []
+          original = {}
           by_file = {}
           for edit in edits:
               rel = clean_rel(edit.get('file'))
@@ -466,6 +467,7 @@ jobs:
               if ROOT not in path.parents or not path.is_file():
                   fail(f'edit file is not in the checkout: {rel}')
               content = path.read_text()
+              original[rel] = content
               planned = []
               for edit in file_edits:
                   old = edit.get('old_snippet') or ''
@@ -557,6 +559,39 @@ jobs:
           tests = subprocess.run(os.environ['TEST_COMMAND'], **options)
           if tests.returncode != 0:
               fail('the tests fail on the patch', (tests.stdout + tests.stderr)[-4000:])
+          # The pipeline is told to write a test that fails before the fix and
+          # passes after. Only the caller can check the first half: run the
+          # suite again with the non-test edits undone and the test edits kept.
+          # A test that asserts what the old code already does is green either
+          # way, and the gate that makes a model's confidence cheap guards
+          # nothing. #443 was exactly that: action.yml's defaults were removed,
+          # and the test set INPUT_PROVIDER itself, so it never read them.
+          if test_edited:
+              reverted = {}
+              for rel in applied:
+                  if re.search(test_re, rel):
+                      continue
+                  path = (ROOT / rel).resolve()
+                  reverted[rel] = path.read_text()
+                  path.write_text(original[rel])
+              try:
+                  # The first setup ran on the patched tree, so a build in it
+                  # produced artifacts from the fix. Run it again on the old
+                  # tree; the project's setup must be idempotent.
+                  if setup:
+                      done = subprocess.run(setup, **options)
+                      if done.returncode != 0:
+                          fail('the setup command fails on the old code',
+                               (done.stdout + done.stderr)[-4000:])
+                  before = subprocess.run(os.environ['TEST_COMMAND'], **options)
+              finally:
+                  for rel, text in reverted.items():
+                      (ROOT / rel).write_text(text)
+              if before.returncode == 0:
+                  fail(
+                      'the test passes on the old code too — it guards nothing',
+                      (before.stdout + before.stderr)[-4000:],
+                  )
 
           for rel in created:
               subprocess.run(['git', '-C', str(ROOT), 'add', '-N', '--', rel], check=False)
