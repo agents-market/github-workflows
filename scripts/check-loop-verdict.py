@@ -153,6 +153,7 @@ def main() -> int:
                 'EXPECTED_PIPELINES': merge_env['EXPECTED_PIPELINES'],
                 'EXPECTED_REF': REF,
                 'EXPECTED_ATTEMPT': ATTEMPT,
+                'EXPECTED_COUNT': str(len(expected)),
             })
 
     def verdict(slug: str, **overrides) -> dict:

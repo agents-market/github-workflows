@@ -130,6 +130,11 @@ jobs:
     name: ${{ matrix.pipeline.label }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      # How many pipelines this run asked for. Every matrix job writes the
+      # same number, so the matrix's outputs collapse to it safely, and the
+      # aggregation can tell a stale list of pipelines from the real one.
+      expected_count: ${{ steps.expected.outputs.count }}
     # Compared against 'true', not 'false'. On pull_request and workflow_dispatch the
     # inputs context is empty, so `inputs.advisory` is '' — and `'' != 'false'` made
     # the dogfood run advisory, i.e. silently green. An unset input must mean strict.
@@ -161,6 +166,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      # How many pipelines this run asked for. The aggregation has a list of
+      # the pipelines it expects, written by hand; this is the number the
+      # matrix actually ran, and the two have to agree.
+      - name: Count the pipelines
+        id: expected
+        run: |
+          echo "count=${{ strategy.job-total }}" >> "$GITHUB_OUTPUT"
 
       # node 22, not 20: openai@7.x declares engines.node >= 22 (EBADENGINE on 20)
       - uses: actions/setup-node@v4
@@ -877,6 +890,10 @@ jobs:
           # the two drift apart.
           EXPECTED_PIPELINES: '["code-review-security-audit","style-review"]'
           EXPECTED_REF: ${{ github.sha }}
+          # How many pipelines the matrix actually ran. The list above is
+          # written by hand, and a stale list would reject a review that did
+          # run — or accept a set nobody asked for.
+          EXPECTED_COUNT: ${{ needs.review.outputs.expected_count }}
           # A re-run writes its own artifacts into the same run, so the
           # artifacts of the previous attempt are still there. A verdict from
           # another attempt is not this attempt's answer.
@@ -897,8 +914,14 @@ jobs:
           expected = json.loads(os.environ['EXPECTED_PIPELINES'])
           expected_ref = os.environ['EXPECTED_REF']
           expected_attempt = os.environ['EXPECTED_ATTEMPT']
+          expected_count = os.environ.get('EXPECTED_COUNT') or ''
           problems = []
           verdicts = {}
+
+          if not expected_count.isdigit() or int(expected_count) != len(expected):
+              problems.append(
+                  f'this run asked for {expected_count or "an unknown number of"} pipelines '
+                  f'and the list of expected pipelines names {len(expected)}')
 
           # The complete set of files this run expects. A file that is not in
           # it is not part of this review, and a file that is missing from it
@@ -996,8 +1019,8 @@ jobs:
           max_severity = next((s for s in sorted(RANK, key=RANK.get, reverse=True) if counts.get(s)), '')
           if missing:
               # A pipeline that did not report is a review that did not
-              # complete. It is not a clean review, and it is not a failed
-              # review either: nobody knows what it would have said.
+              # complete. The job fails: a caller that reads the exit code
+              # must not read "missing" as "nothing found".
               status = 'missing'
           elif any(v['status'] == 'failed' for v in verdicts.values()):
               status = 'failed'
@@ -1005,23 +1028,26 @@ jobs:
               status = 'passed'
 
           with open(os.environ['GITHUB_OUTPUT'], 'a') as handle:
-              handle.write(f'status={status}\n')
-              handle.write(f'finding_counts={json.dumps(counts, sort_keys=True)}\n')
-              handle.write(f'max_severity={max_severity}\n')
-              handle.write(f'ref={expected_ref}\n')
-              handle.write('pipelines=' + json.dumps([
-                  {
-                      'pipeline': v.get('pipeline'),
-                      'status': v.get('status'),
-                      'max_severity': v.get('max_severity'),
-                      'finding_counts': v.get('finding_counts') or {},
-                  }
-                  for v in verdicts.values()
-              ]) + '\n')
+              if status == 'missing':
+                  # The one answer that is published even when the run fails:
+                  # a caller that reads the outputs must not read a review
+                  # that did not happen as a review that found nothing.
+                  handle.write('status=missing\n')
+              else:
+                  handle.write(f'status={status}\n')
+                  handle.write(f'finding_counts={json.dumps(counts, sort_keys=True)}\n')
+                  handle.write(f'max_severity={max_severity}\n')
+                  handle.write(f'ref={expected_ref}\n')
+                  handle.write('pipelines=' + json.dumps([
+                      {
+                          'pipeline': v.get('pipeline'),
+                          'status': v.get('status'),
+                          'max_severity': v.get('max_severity'),
+                          'finding_counts': v.get('finding_counts') or {},
+                      }
+                      for v in verdicts.values()
+                  ]) + '\n')
           print(f"verdict: {status} — {json.dumps(counts, sort_keys=True)} — worst rank {worst}")
           if missing:
-              # A pipeline that did not report is a review that did not
-              # complete. The job fails: a caller that reads the exit code
-              # must not read "missing" as "nothing found".
               sys.exit(f"::error::the pipeline(s) {', '.join(missing)} did not report a verdict")
           PY
