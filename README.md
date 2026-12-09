@@ -30,6 +30,22 @@ pipelines/<name>/
 
 Consumers (any GitHub repo) install pipelines from this repo via the marketplace CLI.
 
+## The loop
+
+Two reference workflows make a repository maintain itself: one files an issue
+per finding, the other turns one issue into one **draft** pull request whose
+test is red before the patch and green after it. A human merges.
+
+- [`docs/install.md`](docs/install.md) — two workflows, one secret, one policy
+  file, and what each step costs.
+- [`docs/loop-policy.md`](docs/loop-policy.md) — `.agentsmarket/loop.yaml`: the
+  gate, the ceiling, the conventions, and how the ladder is written down.
+- [`pipelines/lazy-init`](pipelines/lazy-init/) — the pipeline that writes the
+  policy: an interview with the questions the files cannot answer, then the
+  file.
+- [`pipelines/lazy-fix`](pipelines/lazy-fix/) — one finding to one patch, with
+  the test.
+
 ## What's here
 
 ### `pipelines/` — canonical pipelines
