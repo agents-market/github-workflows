@@ -42,6 +42,9 @@ AI_ISSUE_FIX = ROOT / 'workflows' / 'ai-issue-fix.yml'
 # verdicts to agree with it.
 REF = 'c' * 40
 
+# The run attempt the fixtures pretend to belong to.
+ATTEMPT = '2'
+
 failures = 0
 checks = 0
 
@@ -124,6 +127,7 @@ def main() -> int:
                 'VERDICT_DIR': str(folder),
                 'EXPECTED_PIPELINES': merge_env['EXPECTED_PIPELINES'],
                 'EXPECTED_REF': REF,
+                'EXPECTED_ATTEMPT': ATTEMPT,
             })
 
     def verdict(slug: str, **overrides) -> dict:
@@ -134,6 +138,7 @@ def main() -> int:
             'failed_count': 0,
             'finding_counts': {'critical': 0, 'high': 0, 'medium': 0, 'low': 0},
             'ref': REF,
+            'attempt': ATTEMPT,
         }
         body.update(overrides)
         return body
@@ -239,66 +244,136 @@ def main() -> int:
     })
     check('the same pipeline reported twice fails the run', code != 0, out)
 
+    # A verdict that contradicts itself: it says "passed" and counts a
+    # critical finding. A caller that reads the status would take it at face
+    # value.
+    code, out, written = verdicts(**{
+        'review-verdict-audit': verdict(audit, finding_counts={'critical': 1}),
+        'review-verdict-style': verdict(style),
+    })
+    check('a verdict that contradicts its counts fails the run', code != 0, out)
+
+    # A verdict from a previous attempt of this run. The re-run writes its own
+    # artifacts into the same run, so the old ones are still there.
+    code, out, written = verdicts(**{
+        'review-verdict-audit': verdict(audit, attempt='1'),
+        'review-verdict-style': verdict(style),
+    })
+    check('a verdict from another attempt is not this attempt\'s answer',
+          code == 0 and written.get('status') == 'missing',
+          f'{code} {written.get("status", "")}')
+
     # The step that writes a verdict writes nothing that cannot be read.
     write = step_script(AI_REVIEW, 'Write the verdict')
 
-    def write_verdict(env: dict[str, str]) -> tuple[int, str]:
+    def write_verdict(env: dict[str, str]) -> tuple[int, str, dict | None]:
+        """Run the step that writes a verdict; return what it wrote."""
         with tempfile.TemporaryDirectory() as directory:
             environment = dict(os.environ)
             environment.update(env)
+            environment['RUNNER_TEMP'] = directory
             done = subprocess.run(
                 [sys.executable, '-'], input=write, env=environment,
                 capture_output=True, text=True, cwd=directory,
             )
-            return done.returncode, done.stdout + done.stderr
+            path = Path(directory) / f"verdict-{env.get('SLUG', '')}.json"
+            body = json.loads(path.read_text()) if path.is_file() else None
+            return done.returncode, done.stdout + done.stderr, body
 
     slug = 'check-loop-verdict-probe'
-    code, out = write_verdict({
+    code, out, body = write_verdict({
         'SLUG': slug,
         'STATUS': 'passed',
         'MAX_SEVERITY': 'medium',
         'FAILED_COUNT': '0',
         'COUNTS': json.dumps({'critical': 0, 'high': 0, 'medium': 1, 'low': 0}),
         'REF': REF,
+        'ATTEMPT': ATTEMPT,
     })
     check('a verdict the review can write is written', code == 0, out)
-    written_file = Path('/tmp') / f'verdict-{slug}.json'
-    if written_file.is_file():
-        body = json.loads(written_file.read_text())
+    check('  the verdict is written', body is not None, out)
+    if body:
         check('  the counts are in the verdict',
               body.get('finding_counts', {}).get('medium') == 1,
               json.dumps(body.get('finding_counts')))
-        written_file.unlink()
+        check('  the verdict names the attempt it belongs to',
+              body.get('attempt') == ATTEMPT, str(body.get('attempt')))
 
-    code, out = write_verdict({
+    code, out, _body = write_verdict({
         'SLUG': '../escape',
         'STATUS': 'passed',
         'MAX_SEVERITY': '',
         'FAILED_COUNT': '0',
         'COUNTS': json.dumps({}),
         'REF': REF,
+        'ATTEMPT': ATTEMPT,
     })
     check('a slug that is not a plain name is refused', code != 0, out)
 
-    code, out = write_verdict({
+    code, out, _body = write_verdict({
         'SLUG': slug,
         'STATUS': '',
         'MAX_SEVERITY': '',
         'FAILED_COUNT': '0',
         'COUNTS': json.dumps({}),
         'REF': REF,
+        'ATTEMPT': ATTEMPT,
     })
     check('a review that reported no status is refused', code != 0, out)
 
-    code, out = write_verdict({
+    code, out, _body = write_verdict({
         'SLUG': slug,
         'STATUS': 'passed',
         'MAX_SEVERITY': '',
         'FAILED_COUNT': '0',
         'COUNTS': json.dumps({'critical': 'many'}),
         'REF': REF,
+        'ATTEMPT': ATTEMPT,
     })
     check('a count that is not a count is refused', code != 0, out)
+
+    # A verdict that contradicts itself is not written.
+    code, out, _body = write_verdict({
+        'SLUG': slug,
+        'STATUS': 'passed',
+        'MAX_SEVERITY': 'critical',
+        'FAILED_COUNT': '0',
+        'COUNTS': json.dumps({'critical': 1, 'high': 0, 'medium': 0, 'low': 0}),
+        'REF': REF,
+        'ATTEMPT': ATTEMPT,
+    })
+    check('a verdict that contradicts its counts is refused', code != 0, out)
+
+    code, out, _body = write_verdict({
+        'SLUG': slug,
+        'STATUS': 'failed',
+        'MAX_SEVERITY': 'critical',
+        'FAILED_COUNT': '1',
+        'COUNTS': json.dumps({'critical': 1, 'high': 0, 'medium': 0, 'low': 0}),
+        'REF': REF,
+        'ATTEMPT': ATTEMPT,
+    })
+    check('a verdict that agrees with its counts is written', code == 0, out)
+
+    # The download of the verdicts is not exempt: a download that fails is a
+    # review that did not happen, and it must not read as one that found
+    # nothing.
+    download = step_spec(AI_REVIEW, 'Download the verdicts')
+    check('a download that fails fails the run',
+          not download.get('continue-on-error'),
+          str(download.get('continue-on-error')))
+
+    # The action's own threshold is written down, because the verdict's
+    # numbers are recomputed against it.
+    action_calls = [
+        step for job in (spec.get('jobs') or {}).values()
+        for step in job.get('steps') or []
+        if str(step.get('uses') or '').startswith('agents-market/pipeline-action@')
+    ]
+    check('the review says which threshold fails it',
+          bool(action_calls) and all(
+              (step.get('with') or {}).get('fail_on') == 'critical' for step in action_calls),
+          ', '.join(str((step.get('with') or {}).get('fail_on')) for step in action_calls))
 
     # The contract between the two files: an output the reusable workflow does
     # not declare reads as an empty string, and an empty string reads as "the
