@@ -614,7 +614,7 @@ jobs:
     # so the canonical review is called explicitly with the diff. Pinned by
     # SHA: `latest` is a moving ref, and the review runs the caller's diff
     # with the caller's key. Bump the SHA when the review is meant to change.
-    uses: agents-market/github-workflows/.github/workflows/ai-review.yml@a47a4000899006b130d4e546edaf9326952fca82
+    uses: agents-market/github-workflows/.github/workflows/ai-review.yml@9bee587b53a7c0801ff56bc070efbb004f8d3cfb
     with:
       code_diff: ${{ needs.fix.outputs.diff }}
     secrets:

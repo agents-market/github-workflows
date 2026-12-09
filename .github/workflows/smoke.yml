@@ -211,6 +211,14 @@ jobs:
               *"<"*|*">"*)
                 echo "::error::an example names a placeholder, not a ref: $REF"; exit 1;;
             esac
+            # A full SHA is the pin the repository asks for, and it is not a
+            # tag or a head: fetch it and let git say whether it resolves.
+            if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then
+              git fetch -q --depth=1 origin "$REF" \
+                || { echo "::error::an example names $REF, which does not resolve in agents-market/github-workflows"; exit 1; }
+              echo "example resolves: $REF"
+              continue
+            fi
             git ls-remote --exit-code --tags "$URL" "refs/tags/$REF" >/dev/null \
               || git ls-remote --exit-code --heads "$URL" "refs/heads/$REF" >/dev/null \
               || { echo "::error::an example names $REF, which does not resolve in agents-market/github-workflows"; exit 1; }
