@@ -57,9 +57,20 @@ def check(name: str, ok: bool, detail: str = '') -> None:
         print(f'FAIL {name}{f" — {detail}" if detail else ""}')
 
 
+def load(path: Path):
+    """The workflow file, parsed.
+
+    A workflow file is a few hundred lines. One that is much larger is not a
+    workflow file, and parsing it is a way to spend the runner's memory.
+    """
+    if path.stat().st_size > 200_000:
+        raise SystemExit(f'{path} is too large to be a workflow file')
+    return yaml.safe_load(path.read_text())
+
+
 def step_spec(path: Path, name: str) -> dict:
     """The workflow step with this name."""
-    spec = yaml.safe_load(path.read_text())
+    spec = load(path)
     for job in (spec.get('jobs') or {}).values():
         for step in job.get('steps') or []:
             if step.get('name') == name:
@@ -85,7 +96,9 @@ def run(script, env: dict[str, str]) -> tuple[int, str, dict[str, str]]:
     with tempfile.TemporaryDirectory() as directory:
         output = Path(directory) / 'output'
         output.touch()
-        environment = dict(os.environ)
+        # An allowlist, not the machine's environment: a check that runs code
+        # hands it what it needs and nothing else.
+        environment = {'PATH': os.environ.get('PATH', '')}
         environment.update(env)
         environment['GITHUB_OUTPUT'] = str(output)
         if isinstance(script, Path):
@@ -108,7 +121,7 @@ def main() -> int:
         print(f'no {AI_REVIEW}', file=sys.stderr)
         return 1
 
-    spec = yaml.safe_load(AI_REVIEW.read_text())
+    spec = load(AI_REVIEW)
     merge = step_script(AI_REVIEW, 'Merge the verdicts')
     merge_env = step_spec(AI_REVIEW, 'Merge the verdicts').get('env') or {}
     expected = json.loads(merge_env['EXPECTED_PIPELINES'])
@@ -120,6 +133,9 @@ def main() -> int:
     check('the aggregation expects exactly the pipelines the matrix runs',
           sorted(expected) == sorted(entry['slug'] for entry in matrix),
           f"{expected} vs {[entry['slug'] for entry in matrix]}")
+    check('every pipeline is named after a plain name',
+          all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', slug) for slug in expected),
+          ', '.join(expected))
 
     def verdicts(**files) -> tuple[int, str, dict[str, str]]:
         """Run the aggregation over the given verdicts.
@@ -287,7 +303,7 @@ def main() -> int:
     def write_verdict(env: dict[str, str]) -> tuple[int, str, dict | None]:
         """Run the step that writes a verdict; return what it wrote."""
         with tempfile.TemporaryDirectory() as directory:
-            environment = dict(os.environ)
+            environment = {'PATH': os.environ.get('PATH', '')}
             environment.update(env)
             environment['RUNNER_TEMP'] = directory
             done = subprocess.run(

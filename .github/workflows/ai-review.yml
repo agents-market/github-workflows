@@ -366,9 +366,9 @@ jobs:
           import json, os, re, sys
 
           # The slug becomes a file name and an artifact name. It has to start
-          # with a letter or a digit: `..` and `-x` are names that mean
-          # something else to a shell and to a path.
-          PLAIN_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
+          # with a letter or a digit, and it carries no dots: `..` and `-x`
+          # are names that mean something else to a shell and to a path.
+          PLAIN_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]*$')
           SEVERITIES = ('critical', 'high', 'medium', 'low')
           STATUSES = ('passed', 'failed')
           RANK = {'critical': 4, 'high': 3, 'medium': 2, 'low': 1}
@@ -885,6 +885,14 @@ jobs:
           expected_attempt = os.environ['EXPECTED_ATTEMPT']
           problems = []
           verdicts = {}
+
+          # The complete set of files this run expects. A file that is not in
+          # it is not part of this review, and a file that is missing from it
+          # is a review that did not complete.
+          wanted = {f'verdict-{slug}.json' for slug in expected}
+          for name in sorted(os.listdir(os.environ['VERDICT_DIR'])):
+              if name not in wanted:
+                  problems.append(f'{name}: this run did not ask for this file')
 
           for path in sorted(glob.glob(os.path.join(os.environ['VERDICT_DIR'], '*.json'))):
               name = os.path.basename(path)
