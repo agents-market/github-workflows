@@ -105,6 +105,14 @@ jobs:
       - name: The gate refuses what it cannot prove
         run: python3 scripts/check-loop-gate.py
 
+      # The gate writes one receipt per run, and the receipt is the only
+      # record of what the loop produced. The stats script is what turns a
+      # directory of them into the yield, and its arithmetic fails quietly:
+      # a percentage of nothing, refusals in file order, a cost that was
+      # never in the receipt. This checks those answers, not the numbers.
+      - name: The receipt stats count what the gate writes
+        run: python3 scripts/check-loop-stats.py
+
       # style-review spent five threads on a 75-line YAML file, and not one of
       # them was a defect: advice the repository's own formatter contradicts,
       # a comment length rule no repository has, and two "magic numbers" that
