@@ -272,7 +272,7 @@ jobs:
         # Pinned to the sync commit that carries the MiniMax effort fix
         # (monorepo 43bc006). v0.4.12 rejects M3.1-Flash; the next published
         # release (0.6.1) replaces this SHA.
-        uses: agents-market/pipeline-action@e19563bb643a42831237266bdab910f8286a1c7d
+        uses: agents-market/pipeline-action@e19563bb643a42831237266bdab910f8286a1c7d # v0.6.0
         env:
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           INPUT_SEVERITY_THRESHOLD: ${{ matrix.pipeline.severity }}
@@ -297,7 +297,7 @@ jobs:
         # failed first attempt makes GitHub skip every later step that has not
         # opted out of the implicit `success()` — including this one.
         if: always() && steps.review.outcome == 'failure'
-        uses: agents-market/pipeline-action@e19563bb643a42831237266bdab910f8286a1c7d
+        uses: agents-market/pipeline-action@e19563bb643a42831237266bdab910f8286a1c7d # v0.6.0
         env:
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           INPUT_SEVERITY_THRESHOLD: ${{ matrix.pipeline.severity }}

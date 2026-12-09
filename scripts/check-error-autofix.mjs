@@ -1002,11 +1002,14 @@ const PUBLISH_ENV = {
       pins.push({ file: file.slice(root.length + 1), ref: m[1], version: m[2] ?? null });
     }
   }
-  check('the repo pins the action somewhere', pins.length > 0, String(pins.length));
-  const floating = pins.filter((p) => !/^[0-9a-f]{40}$/.test(p.ref));
+  // A README shows the shape of a pin; `<sha>` is a placeholder, not a
+  // floating tag. The real pins are the ones in the workflows.
+  const real = pins.filter((p) => p.ref !== '<sha>');
+  check('the repo pins the action somewhere', real.length > 0, String(real.length));
+  const floating = real.filter((p) => !/^[0-9a-f]{40}$/.test(p.ref));
   check('every action pin is a full commit SHA', floating.length === 0,
     floating.map((p) => `${p.file}: ${p.ref}`).join(', '));
-  const tooOld = pins.filter((p) => {
+  const tooOld = real.filter((p) => {
     if (!p.version) return true;
     const parts = p.version.replace(/^v/, '').split('.').map(Number);
     for (let i = 0; i < 3; i++) {
