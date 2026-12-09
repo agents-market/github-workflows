@@ -46,6 +46,28 @@ test is red before the patch and green after it. A human merges.
 - [`pipelines/lazy-fix`](pipelines/lazy-fix/) — one finding to one patch, with
   the test.
 
+### The two halves, as scripts
+
+The two loop workflows are the files adopters paste, and a file a person has
+to read cannot be 700 lines. The logic therefore lives in scripts the
+workflows fetch at `LOOP_GATE_REF` — the same ref the gate is fetched at:
+
+- [`scripts/loop-fix.py`](scripts/loop-fix.py) — the fix half: the policy, the
+  finding, the ceiling, the source files, the two attempts, the pull request
+  text, the branch, and what the issue is told when there is no pull request.
+- [`scripts/loop-review.py`](scripts/loop-review.py) — the review half: the
+  model, the run, the summary, and the dispatch of the fix for the issues the
+  review filed.
+- [`scripts/loop-gate.py`](scripts/loop-gate.py) — the gate: whether the
+  patch may become a pull request. It is the one part a model cannot argue
+  with, and it did not move.
+
+Each script is a thin `main()` over plain functions, so
+[`scripts/check-loop-fix.py`](scripts/check-loop-fix.py) and
+[`scripts/check-loop-review.py`](scripts/check-loop-review.py) can import the
+functions and check them against throwaway directories — no network, no token,
+no model. The checks are what say the code still behaves after it moved.
+
 ### The yield
 
 Every `ai-issue-fix.yml` run writes `loop-receipt.json` — the finding, the

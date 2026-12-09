@@ -8,6 +8,9 @@
 # What it costs: one review is two model calls' worth of tokens on the model
 # you choose. `lazy-review` changes no code; the journal of the previous run
 # is the baseline, and it is cached between runs.
+#
+# The logic of every step below lives in `scripts/loop-review.py`, fetched at
+# `LOOP_GATE_REF`; the model it asks for is configured by that script.
 name: Lazy Review (daily)
 
 on:
@@ -66,6 +69,8 @@ env:
   # A workflow_dispatch overrides both.
   DEFAULT_SCOPE: ${{ vars.LAZY_REVIEW_SCOPE || 'HEAD .' }}
   DEFAULT_MIN_SEVERITY: ${{ vars.LAZY_REVIEW_MIN_SEVERITY || 'should_fix' }}
+  # The review script is fetched at this ref, the same one the fix half uses.
+  LOOP_GATE_REF: latest
 
 jobs:
   review:
@@ -91,78 +96,34 @@ jobs:
         with:
           node-version: '22'
 
+      # OpenCode 2 has its own installer; the v1 one refuses a 2.x version.
       - name: Install OpenCode
         run: |
           set -euo pipefail
-          # OpenCode 2 has its own installer; the v1 one refuses a 2.x version.
           curl -fsSL https://opencode.ai/v2/install | bash -s -- --version "$OPENCODE_VERSION" --no-modify-path
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
 
+      # The script is code and it lives in one place: agents-market/github-workflows,
+      # at a ref that passed the consumer smoke test.
+      - name: Fetch the script
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://raw.githubusercontent.com/agents-market/github-workflows/${LOOP_GATE_REF}/scripts/loop-review.py" -o "$RUNNER_TEMP/loop-review.py"
+          python3 -m py_compile "$RUNNER_TEMP/loop-review.py"
+
       # A runner has no OpenCode config, and the model this workflow asks for
-      # is not in OpenCode's catalog: the block below is what makes
-      # `--model minimax/MiniMax-M3` resolve. It goes beside the worktree the
-      # audit runs in, not into the operator's HOME, and the agent finds it by
-      # walking up from its cwd. No environment variable carries it: the
-      # runtime runs the agent CLI with no secrets in its environment — the
-      # CLI carries its own authorization.
+      # is not in OpenCode's catalog: the block the script writes is what
+      # makes `--model minimax/MiniMax-M3` resolve. It goes beside the
+      # worktree the audit runs in, not into the operator's HOME, and the agent
+      # finds it by walking up from its cwd. No environment variable carries
+      # it: the runtime runs the agent CLI with no secrets in its environment —
+      # the CLI carries its own authorization.
       - name: Configure the model
         env:
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           MODEL: ${{ env.MODEL }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os, pathlib
-
-          model = os.environ['MODEL']
-          if '/' not in model:
-              print(f'::error::LAZY_REVIEW_MODEL must be <provider>/<model>, got {model!r}')
-              raise SystemExit(1)
-          provider_name = model.split('/', 1)[0]
-          path = pathlib.Path(os.environ['TMPDIR']) / 'opencode.json'
-          path.parent.mkdir(parents=True, exist_ok=True)
-          config = json.loads(path.read_text()) if path.exists() else {}
-          config.setdefault('$schema', 'https://opencode.ai/config.json')
-          providers = config.setdefault('provider', {})
-
-          if provider_name == 'minimax':
-              key = os.environ.get('MINIMAX_API_KEY', '')
-              if not key:
-                  print('::error::LAZY_REVIEW_MODEL asks for minimax; set the MINIMAX_API_KEY secret')
-                  raise SystemExit(1)
-              provider = providers.setdefault('minimax', {})
-              provider['npm'] = '@ai-sdk/anthropic'
-              options = provider.setdefault('options', {})
-              options['baseURL'] = 'https://api.minimax.io/anthropic/v1'
-              options['apiKey'] = key
-              provider.setdefault('models', {}).setdefault('MiniMax-M3', {
-                  'name': 'MiniMax-M3',
-                  'limit': {'context': 1_000_000, 'input': 276_000, 'output': 64_000},
-              })
-          elif provider_name == 'openrouter':
-              key = os.environ.get('OPENROUTER_API_KEY', '')
-              if not key:
-                  print('::error::LAZY_REVIEW_MODEL asks for openrouter; set the OPENROUTER_API_KEY secret')
-                  raise SystemExit(1)
-              provider = providers.setdefault('openrouter', {})
-              provider['npm'] = '@openrouter/ai-sdk-provider'
-              provider.setdefault('options', {})['apiKey'] = key
-              # OpenCode refuses a model its catalog does not know. The whole
-              # id after the provider is an OpenRouter model id, and the map
-              # below is what makes it resolvable.
-              model_name = model.split('/', 1)[1]
-              provider.setdefault('models', {}).setdefault(model_name, {'name': model_name})
-          else:
-              print(
-                  f'::error::LAZY_REVIEW_MODEL names provider {provider_name!r}; '
-                  'this workflow configures minimax and openrouter'
-              )
-              raise SystemExit(1)
-
-          path.write_text(json.dumps(config, indent=2))
-          print(f'model: {model} (provider {provider_name})')
-          PY
+        run: python3 "$RUNNER_TEMP/loop-review.py" model-config
 
       - name: Install the agentsmarket CLI
         run: npm install -g "@agentsmarket/cli@${AGENTSMARKET_CLI_VERSION}"
@@ -204,6 +165,9 @@ jobs:
           restore-keys: |
             lazy-review-journal-${{ github.repository_id }}-
 
+      # The review is one long model call through the agent CLI. A provider
+      # hiccup kills it at the fifth minute, and a nightly job that loses a
+      # night to a 500 is a job nobody trusts. One retry.
       - name: Run the review
         env:
           GH_TOKEN: ${{ github.token }}
@@ -213,76 +177,12 @@ jobs:
           SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || '' }}
           MIN_SEVERITY: ${{ github.event_name == 'workflow_dispatch' && inputs.min_severity || '' }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
-        run: |
-          set -euo pipefail
-          INPUTS=$(python3 - <<'PY'
-          import json, os
-          print(json.dumps({
-              'scope': os.environ['SCOPE'] or os.environ['DEFAULT_SCOPE'],
-              'adapter': os.environ['ADAPTER'],
-              'model': os.environ['MODEL'],
-              'min_severity': os.environ['MIN_SEVERITY'] or os.environ['DEFAULT_MIN_SEVERITY'],
-              'max_findings': 20,
-              'dry_run': os.environ['DRY_RUN'] == 'true',
-              'repo': os.environ['GITHUB_REPOSITORY'],
-              'run_url': f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
-          }))
-          PY
-          )
-          # The review is one long model call through the agent CLI. A
-          # provider hiccup kills it at the fifth minute, and a nightly job
-          # that loses a night to a 500 is a job nobody trusts. One retry.
-          for attempt in 1 2; do
-            if agentsmarket pipeline call lazy-review --local \
-              --file "${{ steps.install.outputs.path }}" \
-              --no-color \
-              --inputs "$INPUTS" | tee "$RUNNER_TEMP/review.out"; then
-              exit 0
-            fi
-            echo "::warning::the review failed on attempt $attempt (the provider or the agent CLI, not the code)"
-            sleep 30
-          done
-          exit 1
+          PIPELINE_PATH: ${{ steps.install.outputs.path }}
+        run: python3 "$RUNNER_TEMP/loop-review.py" run
 
       - name: Summarize
         if: always()
-        run: |
-          set -euo pipefail
-          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import json, re, pathlib
-          path = pathlib.Path(__import__('os').environ['RUNNER_TEMP']) / 'review.out'
-          if not path.exists():
-              print('No review output.')
-              raise SystemExit
-          text = re.sub(r'\x1b\[[0-9;]*m', '', path.read_text(errors='replace'))
-          dec = json.JSONDecoder()
-          last = None
-          i = 0
-          while True:
-              j = text.find('{', i)
-              if j < 0:
-                  break
-              try:
-                  obj, i = dec.raw_decode(text, j)
-              except Exception:
-                  i = j + 1
-                  continue
-              if isinstance(obj, dict) and ('actions' in obj or 'diff' in obj):
-                  last = obj
-          if last is None:
-              print('No stage output to summarize.')
-              raise SystemExit
-          counts = last.get('counts') or {}
-          print('### Lazy review')
-          print(f"- dry run: **{last.get('dry_run')}**")
-          print(f"- issues: {counts}")
-          actions = last.get('actions') or []
-          for a in actions[:20]:
-              print(f"  - {a.get('action')}: {a.get('title') or a.get('issue')}")
-          skipped = last.get('skipped') or []
-          for s in skipped[:10]:
-              print(f"  - skipped: {s.get('reason')}")
-          PY
+        run: python3 "$RUNNER_TEMP/loop-review.py" summarize
 
       # The issue is filed by GITHUB_TOKEN, and a run caused by GITHUB_TOKEN
       # starts no other workflow — `issues: opened` included. The fix half is
@@ -298,53 +198,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           MAX_OPEN_PRS: ${{ vars.LAZY_FIX_MAX_OPEN_PRS || '3' }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY' > "$RUNNER_TEMP/new-issues.txt"
-          import json, os, re, subprocess, sys
-
-          path = os.path.join(os.environ['RUNNER_TEMP'], 'review.out')
-          text = open(path, errors='replace').read() if os.path.exists(path) else ''
-          text = re.sub(r'\x1b\[[0-9;]*m', '', text)
-          dec = json.JSONDecoder()
-          last, i = None, 0
-          while True:
-              j = text.find('{', i)
-              if j < 0:
-                  break
-              try:
-                  obj, i = dec.raw_decode(text, j)
-              except Exception:
-                  i = j + 1
-                  continue
-              if isinstance(obj, dict) and 'actions' in obj:
-                  last = obj
-          candidates = []
-          for action in (last or {}).get('actions') or []:
-              url = action.get('issue') or ''
-              match = re.search(r'/issues/(\d+)$', url)
-              if action.get('action') in ('create', 'update') and match:
-                  candidates.append(match.group(1))
-          ceiling = int(os.environ.get('MAX_OPEN_PRS') or 0)
-          if ceiling > 0:
-              out = subprocess.check_output([
-                  'gh', 'pr', 'list', '--repo', os.environ['REPO'], '--state', 'open',
-                  '--json', 'body', '--jq',
-                  '[.[] | select(.body | contains("<!-- agentsmarket-fix-issue:"))] | length',
-              ], text=True).strip()
-              headroom = max(0, ceiling - int(out or 0))
-              if len(candidates) > headroom:
-                  print(f'::notice::{len(candidates)} findings to fix, {headroom} under the ceiling of {ceiling}',
-                        file=sys.stderr)
-              candidates = candidates[:headroom]
-          for number in candidates:
-              print(number)
-          PY
-          while read -r number; do
-            [ -n "$number" ] || continue
-            echo "dispatching the fix for #$number"
-            gh workflow run ai-issue-fix.yml --repo "$REPO" -f "issue_number=$number"
-          done < "$RUNNER_TEMP/new-issues.txt"
+        run: python3 "$RUNNER_TEMP/loop-review.py" dispatch
 
       - name: Save the audit journal
         if: success()

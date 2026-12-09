@@ -1,71 +1,9 @@
 # AI Issue Fix — the fix half of the loop.
 #
-# A `lazy-review` issue appears in your repository. This workflow reads the
-# finding out of it, asks `lazy-fix` for the smallest patch, applies the
-# snippets, runs your tests, and opens a **draft** pull request. It never
-# pushes to a branch a human owns. With `auto_merge` on it also marks the
-# draft ready and lets the repository's own protection merge it.
-#
-# The autonomy ladder — one rung per step, not a pile of booleans:
-#
-#   plan     `lazy-review` decides what is wrong and files one issue per
-#            finding. Nothing changes code.
-#   issue    the issue is the unit of work; a human may edit or close it.
-#   patch    this workflow opens a draft pull request whose new test fails
-#            before the fix and passes after it.
-#   merge    `auto_merge` is on AND the repository allows auto-merge: the
-#            draft is marked ready and merges when the checks pass. If the
-#            repository does not allow it, the run says so in the issue and
-#            leaves the pull request for a human; it does not fail.
-#   release  a separate workflow; this one never tags or publishes.
-#
-# Copy this file to `.github/workflows/ai-issue-fix.yml` in your repository
-# and set, in Settings → Secrets and variables → Actions:
-#
-#   secret  MINIMAX_API_KEY        the provider key when LAZY_FIX_PROVIDER=minimax
-#   secret  OPENROUTER_API_KEY     the provider key when LAZY_FIX_PROVIDER=openrouter
-#   secret  OPENCODE_API_KEY       the provider key when LAZY_FIX_PROVIDER=opencode
-#   variable LAZY_FIX_TEST_COMMAND how to run the tests, e.g. `npm test`
-#
-# Or write `.agentsmarket/loop.yaml` — `lazy-init` produces one — and let the
-# repository carry its own policy: tests.command, tests.setup,
-# tests.working_directory, tests.glob, tests.require_test,
-# limits.max_open_prs, conventions, autonomy. A value in the file wins over
-# the same setting in a repository variable; a missing file changes nothing.
-#
-# Optional variables:
-#
-#   LAZY_FIX_SETUP_COMMAND run before the tests, e.g. `npm ci`
-#   LAZY_FIX_WORKING_DIR   where the tests run, default `.`
-#   LAZY_FIX_TEST_GLOB     the regex a new test path must match to run,
-#                          default `(^|/)tests?/|(^|/)__tests__/`
-#   LAZY_FIX_REQUIRE_TEST  `false` lets a fix with no test become a pull
-#                          request — for a docs or workflow repository
-#   LAZY_FIX_MAX_OPEN_PRS  the ceiling on open fix pull requests, default 3,
-#                          0 = unlimited
-#   LAZY_FIX_AUTO_MERGE    `true` lets an issue-triggered run enable
-#                          auto-merge; a manual dispatch's auto_merge input
-#                          wins when it is true. `autonomy: merge` in
-#                          loop.yaml does the same, and is the file'd form.
-#   LAZY_FIX_REPO_CONTEXT  what the project is and the conventions to follow
-#   LAZY_FIX_PROVIDER      `minimax` (default), `openrouter` or `opencode`.
-#                          `opencode` is the Go gateway (/inference/go), so a
-#                          Go plan is what it bills — the cheapest of the three
-#                          on an open-weight model, and the one whose limits a
-#                          plan already paid for.
-#   LAZY_FIX_MODEL         a model the provider serves. `MiniMax-M3` by
-#                          default; with openrouter any id it routes,
-#                          e.g. `anthropic/claude-3.5-sonnet`
-#   AGENTSMARKET_CLI_VERSION  pin the CLI; the default is the version the
-#                          review half pins, so the two halves run one CLI
-#
-# One repository setting has to be on, or the pull request is refused by
-# GitHub: Settings → Actions → General → Workflow permissions → "Allow GitHub
-# Actions to create and approve pull requests".
-#
-# The review job is called explicitly: a pull request opened by GITHUB_TOKEN
-# does not trigger the `pull_request` event, so a review that guards every
-# other pull request would never run on this one.
+# The setup, the variables, the policy file and the autonomy ladder are in
+# `docs/loop-policy.md` of agents-market/github-workflows; the logic of every
+# step below is in `scripts/loop-fix.py` and `scripts/loop-gate.py`, fetched
+# at `LOOP_GATE_REF`.
 name: AI Issue Fix
 
 on:
@@ -89,17 +27,13 @@ permissions:
   issues: write
 
 concurrency:
-  # One fix per issue at a time; two runs of the same issue would race for
-  # the branch.
+  # One fix per issue at a time; two runs of the same issue would race for the branch.
   group: ai-issue-fix-${{ github.event.issue.number || inputs.issue_number }}
   cancel-in-progress: false
 
 env:
   AGENTSMARKET_CLI_VERSION: ${{ vars.AGENTSMARKET_CLI_VERSION || '0.34.0' }}
   LAZY_FIX_VERSION: '0.1.4'
-  # The gate is fetched from the repository that owns it, at the ref that
-  # passed the consumer smoke test. Pin a SHA in a fork that cannot take a
-  # moving ref.
   LOOP_GATE_REF: latest
   PROVIDER: ${{ vars.LAZY_FIX_PROVIDER || 'minimax' }}
   MODEL: ${{ vars.LAZY_FIX_MODEL || 'MiniMax-M3' }}
@@ -117,8 +51,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      # The throwaway identity lives here, not in a self-hosted runner's HOME:
-      # the operator's identity is not this workflow's to read or replace.
+      # The throwaway identity lives here, not in a self-hosted runner's HOME.
       XDG_CONFIG_HOME: ${{ github.workspace }}/../loop-config
     outputs:
       pr_ready: ${{ steps.apply.outputs.pr_ready }}
@@ -132,124 +65,32 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          # The test the gate runs is code the model wrote. It must not find a
-          # token in .git/config; the one step that pushes sets its own URL.
+          # The test the gate runs is code the model wrote: it must not find a token in .git/config.
           persist-credentials: false
-
-      # `.agentsmarket/loop.yaml` is the policy of the loop: it lives in the
-      # repository, so a fork carries it, and CI is not decided by settings
-      # nobody can diff. When the file is there it wins over the repository
-      # variables; when it is not, every variable behaves as before.
+      # The gate and the fix script live in one place - agents-market/github-workflows, at a ref that passed the consumer smoke test.
+      - name: Fetch the scripts
+        run: |
+          set -euo pipefail
+          for name in loop-gate.py loop-fix.py; do curl -fsSL "https://raw.githubusercontent.com/agents-market/github-workflows/${LOOP_GATE_REF}/scripts/$name" -o "$RUNNER_TEMP/$name"; python3 -m py_compile "$RUNNER_TEMP/$name"; done
+      # `.agentsmarket/loop.yaml` is the policy of the loop: it lives in the repository, so a fork carries it.
       - name: Read the loop policy
         id: policy
         env:
           DISPATCH_AUTO_MERGE: ${{ inputs.auto_merge }}
           VAR_AUTO_MERGE: ${{ vars.LAZY_FIX_AUTO_MERGE }}
-        run: |
-          set -euo pipefail
-          python3 - "$GITHUB_OUTPUT" <<'PY'
-          import os, sys
-          from pathlib import Path
-
-          path = Path('.agentsmarket/loop.yaml')
-          out = {}
-          if path.is_file():
-              try:
-                  import yaml
-              except ImportError:
-                  # The runner image normally carries PyYAML; a self-hosted
-                  # one may not, and a policy file that cannot be read is not
-                  # a reason to run with the defaults nobody reviewed.
-                  import subprocess
-                  subprocess.run([sys.executable, '-m', 'pip', 'install', '--quiet', 'pyyaml'], check=True)
-                  import yaml
-              doc = yaml.safe_load(path.read_text()) or {}
-              if not isinstance(doc, dict):
-                  sys.exit(f'::error::{path} is not a mapping')
-
-              def text(value):
-                  if value is None:
-                      return ''
-                  if isinstance(value, bool):
-                      return 'true' if value else 'false'
-                  return str(value).strip()
-
-              tests = doc.get('tests') or {}
-              limits = doc.get('limits') or {}
-              autonomy = text(doc.get('autonomy'))
-              out = {
-                  'test_command': text(tests.get('command')),
-                  'setup_command': text(tests.get('setup')),
-                  'working_directory': text(tests.get('working_directory')),
-                  'test_glob': text(tests.get('glob')),
-                  'require_test': text(tests.get('require_test', True)),
-                  'test_failure': text(tests.get('failure')),
-                  'max_open_prs': text(limits.get('max_open_prs')),
-                  'repo_context': text(doc.get('conventions')),
-                  'autonomy': autonomy,
-              }
-              print(f"policy: {path} — autonomy {autonomy or 'unset'}; gate from "
-                    f"{'loop.yaml' if out['test_command'] else 'repository variables'}")
-
-          # The merge rung: a dispatch input wins, then the policy, then the
-          # variable that predates the file.
-          asked = any(
-              (os.environ.get(k) or '').lower() == 'true'
-              for k in ('DISPATCH_AUTO_MERGE', 'VAR_AUTO_MERGE')
-          )
-          out['auto_merge'] = 'true' if asked or out.get('autonomy') in ('merge', 'release') else ''
-
-          with open(sys.argv[1], 'a') as f:
-              for key, value in out.items():
-                  f.write(f'{key}<<AGENTSMARKET_EOF\n{value}\nAGENTSMARKET_EOF\n')
-          PY
+        run: python3 "$RUNNER_TEMP/loop-fix.py" policy
 
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
 
-      # The job's PATH is not the host's PATH: one of this runner's
-      # instances was started without nvm, so `pnpm` existed on the machine
-      # and was 'command not found' inside the job. corepack ships with Node
-      # and reads `packageManager` from package.json, so the job brings its
-      # own package manager instead of borrowing the runner's.
-      - name: Enable the package manager
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/bin"
-          corepack enable --install-directory "$RUNNER_TEMP/bin"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-          COREPACK_ENABLE_DOWNLOAD_PROMPT=0 "$RUNNER_TEMP/bin/pnpm" --version
-
-      - name: Install the agentsmarket CLI
-        run: npm install -g "@agentsmarket/cli@${AGENTSMARKET_CLI_VERSION}"
-
-      - name: Ensure an agent identity
-        run: |
-          set -euo pipefail
-          mkdir -p "$XDG_CONFIG_HOME/agentsmarket"
-          chmod 700 "$XDG_CONFIG_HOME/agentsmarket"
-          if [ ! -f "$XDG_CONFIG_HOME/agentsmarket/config.json" ]; then
-            agentsmarket init
-          fi
-          chmod 600 "$XDG_CONFIG_HOME/agentsmarket/agent.key" 2>/dev/null || true
+      - name: Set the runner up
+        run: python3 "$RUNNER_TEMP/loop-fix.py" setup
 
       - name: Install the fix pipeline
         id: install
-        run: |
-          set -euo pipefail
-          agentsmarket pipeline install "lazy-fix${LAZY_FIX_VERSION:+@$LAZY_FIX_VERSION}"
-          RESOLVED=$(python3 -c "
-          import json
-          lock = json.load(open('.agentsmarket/pipelines/pipeline.lock.yaml'))
-          print(next(p['version'] for p in lock['pipelines'] if p['slug'] == 'lazy-fix'))
-          ")
-          echo "path=.agentsmarket/pipelines/lazy-fix@$RESOLVED/pipeline.yaml" >> "$GITHUB_OUTPUT"
-          agentsmarket pipeline info "lazy-fix@$RESOLVED" | head -8
-
-      # The issue is the input. Only a finding this loop filed is a finding
-      # this loop fixes: the label comes from the review tool, the block comes
-      # from the body writer, and a stranger's issue has neither.
+        run: python3 "$RUNNER_TEMP/loop-fix.py" install
+      # The issue is the input: only a finding this loop filed is a finding this loop fixes.
       - name: Read the finding
         id: finding
         env:
@@ -259,48 +100,8 @@ jobs:
           ASSOCIATION: ${{ github.event.issue.author_association }}
           AUTHOR: ${{ github.event.issue.user.login }}
           EVENT: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os, re, subprocess, sys
-
-          def stop(reason):
-              print(f"::notice::{reason}")
-              with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-                  f.write('skip=true\n')
-              sys.exit(0)
-
-          if os.environ.get('EVENT') != 'workflow_dispatch':
-              trusted = (os.environ.get('ASSOCIATION') in ('OWNER', 'MEMBER', 'COLLABORATOR')
-                         or os.environ.get('AUTHOR') in ('github-actions[bot]', 'app/github-actions'))
-              if not trusted:
-                  stop('the issue was not opened by the repository owner or a collaborator')
-
-          raw = subprocess.check_output([
-              'gh', 'issue', 'view', os.environ['ISSUE'], '--repo', os.environ['REPO'],
-              '--json', 'number,title,body,labels',
-          ], text=True)
-          issue = json.loads(raw)
-          labels = [l['name'] for l in issue['labels']]
-          audit = [l for l in labels if l.startswith('agentsmarket-audit:')]
-          if not audit:
-              stop('not an agentsmarket-audit issue')
-          body = issue['body'] or ''
-          match = re.search(r'<!-- agentsmarket-finding -->\s*~~~~json\n(.*?)\n~~~~', body, re.S)
-          if not match:
-              stop('the issue has no machine-readable finding block')
-          finding = json.loads(match.group(1))
-          for key in ('id', 'path', 'severity', 'title'):
-              if not finding.get(key):
-                  stop(f'the finding block has no {key}')
-          with open('/tmp/finding.json', 'w') as f:
-              json.dump(finding, f)
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-              f.write('skip=false\n')
-              f.write(f"label={audit[0]}\n")
-          print(f"finding {finding['id'][:12]} — {finding['severity']} — {finding['path']}:{finding.get('start_line')}")
-          PY
-
+        run: python3 "$RUNNER_TEMP/loop-fix.py" finding
+      # A fix pull request is one this workflow opened; the ceiling is on how many may be open at once.
       - name: Check the ceiling and the existing fix
         id: ceiling
         if: steps.finding.outputs.skip != 'true'
@@ -311,34 +112,8 @@ jobs:
           MAX: ${{ steps.policy.outputs.max_open_prs || env.MAX_OPEN_PRS }}
           TEST_COMMAND: ${{ steps.policy.outputs.test_command || env.TEST_COMMAND }}
           EVENT: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          if [ -z "$TEST_COMMAND" ]; then
-            echo "::error::Set the repository variable LAZY_FIX_TEST_COMMAND — a fix with no test gate is not opened."
-            exit 1
-          fi
-          # A fix pull request is one this workflow opened, and its body says
-          # so: `gh label create` needs a permission the loop does not have,
-          # and a label that is not there fails the pull request after the
-          # patch and the review have already passed.
-          OPEN=$(gh pr list --repo "$REPO" --state open --json number,body \
-            --jq '[.[] | select(.body | contains("<!-- agentsmarket-fix-issue:"))] | length')
-          DUPLICATE=$(gh pr list --repo "$REPO" --state open --json number,body \
-            --jq "[.[] | select(.body | contains(\"Closes #$ISSUE\"))] | length")
-          echo "open fix PRs: $OPEN (ceiling $MAX); existing fix for #$ISSUE: $DUPLICATE"
-          # A manual dispatch is the operator asking for a replacement: the
-          # branch is force-pushed and the publish step edits the open pull
-          # request. Only a second automatic run is a duplicate.
-          if [ "$DUPLICATE" -gt 0 ] && [ "$EVENT" != "workflow_dispatch" ]; then
-            echo "::notice::A fix for this issue is already open."
-            echo 'skip=true' >> "$GITHUB_OUTPUT"
-          elif [ "$MAX" -gt 0 ] && [ "$OPEN" -ge "$MAX" ]; then
-            echo "::notice::$OPEN fix pull requests are open; the ceiling is $MAX. Merge one and re-run this workflow."
-            echo 'skip=true' >> "$GITHUB_OUTPUT"
-          fi
-
-      # The model is asked to fix code, not to find it: the caller hands it
-      # the file the finding points at and the tests that cover that file.
+        run: python3 "$RUNNER_TEMP/loop-fix.py" ceiling
+      # The model is asked to fix code: the caller hands it the file the finding points at and its tests.
       - name: Collect the source files
         id: sources
         if: steps.finding.outputs.skip != 'true' && steps.ceiling.outputs.skip != 'true'
@@ -349,167 +124,8 @@ jobs:
           REQUIRE_TEST: ${{ steps.policy.outputs.require_test || env.REQUIRE_TEST }}
           PROVIDER: ${{ env.PROVIDER }}
           MODEL: ${{ env.MODEL }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os, re
-          from pathlib import Path
-
-          root = Path(os.environ['GITHUB_WORKSPACE']).resolve()
-          finding = json.loads(Path('/tmp/finding.json').read_text())
-          rel = str(finding['path']).replace('\\', '/').strip()
-          while rel.startswith('./'):
-              rel = rel[2:]
-          rel = rel.lstrip('/')
-          source = (root / rel).resolve()
-          if root not in source.parents:
-              raise SystemExit(f'finding path escapes the repository: {rel}')
-          if not source.is_file():
-              raise SystemExit(f'the finding points at a file that is not in the checkout: {rel}')
-
-          def read(path, cap):
-              text = path.read_text(errors='replace')
-              if len(text) > cap:
-                  raise SystemExit(f'{path.relative_to(root)} is larger than {cap} bytes; the fixer does not send it')
-              return text
-
-          stem = source.stem
-          def package_root(path):
-              for parent in [path.parent, *path.parent.parents]:
-                  if (parent / 'package.json').exists():
-                      return parent
-                  if parent == root:
-                      break
-              return root
-          source_package = package_root(source)
-          tests = []
-          for dirpath, dirnames, filenames in os.walk(root):
-              dirnames[:] = [d for d in dirnames if d not in {
-                  '.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.agentsmarket',
-              }]
-              for name in filenames:
-                  path = Path(dirpath) / name
-                  if not re.search(r'\.(test|spec)\.[cm]?[jt]sx?$', name):
-                      continue
-                  try:
-                      text = path.read_text(errors='replace')
-                  except OSError:
-                      continue
-                  if len(text) > 120_000:
-                      continue
-                  score = 0
-                  if stem in path.stem:
-                      score += 3
-                  if package_root(path) == source_package:
-                      score += 2
-                  if re.search(rf"[/'\"]({re.escape(stem)})(\.js|\.ts|\.mjs|\.cjs|\.jsx|\.tsx)?['\"]", text):
-                      score += 5
-                  if score:
-                      tests.append((score, path))
-          tests.sort(key=lambda item: (-item[0], len(item[1].name)))
-
-          files = {rel: read(source, 200_000)}
-          for _, path in tests[:3]:
-              test_rel = path.relative_to(root).as_posix()
-              if test_rel not in files:
-                  files[test_rel] = read(path, 120_000)
-
-          # A finding can point at a test: "this behaviour is not asserted".
-          # Then the file that has to change is the module the test imports,
-          # and a fixer shown only the test cannot see the fault — it answers
-          # "not fixable" and the attempt is spent. Follow the relative
-          # imports one hop. shortcut: ESM `from '...'` only, no `require`;
-          # upgrade when a CommonJS consumer asks for it.
-          for test_rel in list(files):
-              if not re.search(r'\.(test|spec)\.[cm]?[jt]sx?$', test_rel):
-                  continue
-              base = (root / test_rel).parent
-              for spec in re.findall(r"from\s+['\"](\.[^'\"]+)['\"]", files[test_rel]):
-                  target = (base / spec).resolve()
-                  candidates = [target]
-                  if target.suffix == '.js':
-                      candidates = [target.with_suffix(ext) for ext in ('.ts', '.tsx', '.mts', '.cts')] + candidates
-                  for path in candidates:
-                      if root not in path.parents or not path.is_file():
-                          continue
-                      rel = path.relative_to(root).as_posix()
-                      if rel not in files and path.stat().st_size <= 200_000:
-                          files[rel] = read(path, 200_000)
-                      break
-
-          # The evidence is sometimes in a file the finding only names. A
-          # finding about a default in action.yml cannot be judged from
-          # inputs.ts alone, and a fixer that says "not real" because it was
-          # not shown the file is worse than one that asks for it.
-          text = ' '.join(str(finding.get(key) or '') for key in
-                          ('title', 'what', 'problem', 'fix', 'if_skipped'))
-          def resolve_candidate(candidate):
-              # A bare `action.yml` is written from the package it belongs to,
-              # not from the repository root.
-              paths = [root / candidate]
-              if '/' not in candidate:
-                  for parent in [source.parent, *source.parent.parents]:
-                      paths.append(parent / candidate)
-                      if parent == root:
-                          break
-              for path in paths:
-                  resolved = path.resolve()
-                  if root in resolved.parents and resolved.is_file():
-                      return resolved
-              return None
-
-          related = []
-          for match in re.finditer(r'[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|json|ya?ml|md|toml|ini)', text):
-              candidate = match.group(0).strip('.,;:()')
-              if candidate.startswith('/') or '..' in Path(candidate).parts:
-                  continue
-              if re.search(r'(^|/)\.env|(^|/)[^/]*\.(pem|key|p12)$', candidate):
-                  continue
-              path = resolve_candidate(candidate)
-              if path is None:
-                  continue
-              candidate_rel = path.relative_to(root).as_posix()
-              if candidate_rel in files or candidate_rel in related:
-                  continue
-              if path.stat().st_size > 120_000:
-                  continue
-              related.append(candidate_rel)
-              if len(related) == 3:
-                  break
-          for candidate_rel in related:
-              files[candidate_rel] = read(root / candidate_rel, 120_000)
-
-          context = os.environ.get('REPO_CONTEXT', '').strip()
-          context = (context + '\n' if context else '') + (
-              'Tests live under tests/ or match *.test.* / *.spec.*; a test placed anywhere else '
-              f'never runs. The caller runs: {os.environ["TEST_COMMAND"]}.'
-          )
-          inputs = {
-              'provider': os.environ['PROVIDER'],
-              'model': os.environ['MODEL'],
-              'finding': finding,
-              'source_files': files,
-              'repo_context': context[:4000],
-              'require_test': (os.environ.get('REQUIRE_TEST') or 'true') == 'true',
-              'max_files': 3,
-          }
-          Path('/tmp/lazy-fix-inputs.json').write_text(json.dumps(inputs))
-          print('source files sent:', ', '.join(files))
-          PY
-
-      # The gate is code and it lives in one place: `scripts/loop-gate.py` in
-      # agents-market/github-workflows, fetched at a ref that passed the
-      # consumer smoke test. The model writes snippets, never a diff; every
-      # rule the patch has to obey is checked before a branch exists.
-      - name: Fetch the gate
-        if: steps.finding.outputs.skip != 'true' && steps.ceiling.outputs.skip != 'true'
-        run: |
-          set -euo pipefail
-          curl -fsSL "https://raw.githubusercontent.com/agents-market/github-workflows/${LOOP_GATE_REF}/scripts/loop-gate.py" \
-            -o "$RUNNER_TEMP/loop-gate.py"
-          python3 -m py_compile "$RUNNER_TEMP/loop-gate.py"
-
-
+        run: python3 "$RUNNER_TEMP/loop-fix.py" sources
+      # The fixer is asked twice, and the gate reads both; its reason is what the issue comment carries.
       - name: Try the fix
         id: apply
         if: steps.finding.outputs.skip != 'true' && steps.ceiling.outputs.skip != 'true'
@@ -526,32 +142,9 @@ jobs:
           REQUIRE_TEST: ${{ steps.policy.outputs.require_test || env.REQUIRE_TEST }}
           MIN_CONFIDENCE: '0.5'
           RECEIPT_FILE: ${{ runner.temp }}/loop-receipt.json
-        run: |
-          set -euo pipefail
-          for attempt in 1 2; do
-            echo "::group::Attempt $attempt"
-            if agentsmarket pipeline call lazy-fix --local \
-                 --file "${{ steps.install.outputs.path }}" \
-                 --no-color \
-                 --inputs "$(cat /tmp/lazy-fix-inputs.json)" > "$RUNNER_TEMP/fix-$attempt.out" 2> "$RUNNER_TEMP/fix-$attempt.err"; then
-              if RESULT_FILE="$RUNNER_TEMP/fix-$attempt.out" python3 "$RUNNER_TEMP/loop-gate.py"; then
-                echo "::endgroup::"
-                exit 0
-              fi
-            else
-              echo "::warning::the fix pipeline failed: $(tail -2 "$RUNNER_TEMP/fix-$attempt.err")"
-            fi
-            echo "::endgroup::"
-          done
-          REASON=$(python3 -c "import json;print(json.load(open('/tmp/last-failure.json'))['reason'])" 2>/dev/null || echo 'no usable patch after two attempts')
-          {
-            echo 'pr_ready=false'
-            echo "reason=$REASON"
-          } >> "$GITHUB_OUTPUT"
-          echo "::notice::$REASON"
-
-      # The receipt is the measurement: one JSON per run, with the red class,
-      # the green exit, the patch hash and the policy. It survives the log.
+          PIPELINE_PATH: ${{ steps.install.outputs.path }}
+        run: python3 "$RUNNER_TEMP/loop-fix.py" fix
+      # The receipt is the measurement: one JSON per run, and it survives the log.
       - name: Keep the gate receipt
         if: always() && steps.finding.outputs.skip != 'true' && steps.ceiling.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
@@ -564,17 +157,8 @@ jobs:
       - name: Write the pull request text
         id: meta
         if: steps.apply.outputs.pr_ready == 'true'
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          result = json.loads(Path('/tmp/result.json').read_text())
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-              for name in ('title', 'body', 'branch'):
-                  f.write(f"{name}<<AGENTSMARKET_EOF\n{result[name]}\nAGENTSMARKET_EOF\n")
-          PY
-
+        run: python3 "$RUNNER_TEMP/loop-fix.py" meta
+      # The token is set here, after the tests: the test is code the model wrote.
       - name: Push the branch
         id: commit
         if: steps.apply.outputs.pr_ready == 'true'
@@ -582,24 +166,8 @@ jobs:
           BRANCH: ${{ steps.meta.outputs.branch }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$BRANCH"
-          git add --pathspec-from-file=/tmp/changed.txt
-          git commit -q -m "$(python3 -c "import json;print(json.load(open('/tmp/result.json'))['title'])")"
-          # The branch is ours — named after the finding — so a re-run replaces
-          # it. The fetch gives the lease the remote state to compare against;
-          # without it the lease is satisfied by a branch that moved.
-          #
-          # The token is set here, after the tests, because the test is code
-          # the model wrote and .git/config is readable from it.
-          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
-          git fetch -q origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" || true
-          git push --force-with-lease origin "HEAD:$BRANCH"
-
-
+        run: python3 "$RUNNER_TEMP/loop-fix.py" push
+      # A re-run of an issue that already has a draft says that draft is still open.
       - name: Explain why no pull request was opened
         if: steps.finding.outputs.skip != 'true' && steps.ceiling.outputs.skip != 'true' && steps.apply.outputs.pr_ready != 'true'
         env:
@@ -607,36 +175,13 @@ jobs:
           REPO: ${{ github.repository }}
           ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
           REASON: ${{ steps.apply.outputs.reason }}
-        run: |
-          set -euo pipefail
-          # A re-run of an issue that already has a draft: saying "nothing was
-          # pushed" next to an open pull request reads as if that one is gone.
-          EXISTING=$(gh pr list --repo "$REPO" --state open \
-            --search "Closes #$ISSUE in:body" --json url -q '.[0].url // empty')
-          if [ -n "$EXISTING" ]; then
-            gh issue comment "$ISSUE" --repo "$REPO" --body "The loop tried to fix this finding and stopped:
-
-          > $REASON
-
-          No new patch was pushed. The earlier draft for this finding is still open and unchanged: $EXISTING
-
-          The run is at ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
-          else
-            gh issue comment "$ISSUE" --repo "$REPO" --body "The loop tried to fix this finding and stopped:
-
-          > $REASON
-
-          Nothing was pushed. The run is at ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
-          fi
+        run: python3 "$RUNNER_TEMP/loop-fix.py" explain
 
   review:
     name: Review the fix
     needs: fix
     if: needs.fix.outputs.pr_ready == 'true'
-    # A pull request opened by GITHUB_TOKEN does not trigger `pull_request`,
-    # so the canonical review is called explicitly with the diff. Pinned by
-    # SHA: `latest` is a moving ref, and the review runs the caller's diff
-    # with the caller's key. Bump the SHA when the review is meant to change.
+    # A pull request opened by GITHUB_TOKEN does not trigger `pull_request`, so the review is called explicitly. Pinned by SHA.
     uses: agents-market/github-workflows/.github/workflows/ai-review.yml@9bee587b53a7c0801ff56bc070efbb004f8d3cfb
     with:
       code_diff: ${{ needs.fix.outputs.diff }}
@@ -649,6 +194,15 @@ jobs:
     if: needs.fix.outputs.pr_ready == 'true' && needs.review.result == 'success'
     runs-on: ubuntu-latest
     steps:
+      # The script is code and it lives in one place: agents-market/github-workflows, at a ref that passed the consumer smoke test.
+      - name: Fetch the script
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://raw.githubusercontent.com/agents-market/github-workflows/${LOOP_GATE_REF}/scripts/loop-fix.py" \
+            -o "$RUNNER_TEMP/loop-fix.py"
+          python3 -m py_compile "$RUNNER_TEMP/loop-fix.py"
+
+      # The fix job force-pushes the branch, so a re-run replaces the patch; the pull request that reviews it stays.
       - name: Open it
         id: open
         env:
@@ -659,28 +213,9 @@ jobs:
           TITLE: ${{ needs.fix.outputs.title }}
           BODY: ${{ needs.fix.outputs.body }}
           BASE: ${{ github.event.repository.default_branch }}
-        run: |
-          set -euo pipefail
-          EXISTING=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open \
-            --json url -q '.[0].url // empty')
-          if [ -n "$EXISTING" ]; then
-            # The fix job force-pushes the branch, so a re-run replaces the
-            # patch; the pull request that reviews it stays. Creating a second
-            # one fails on "a pull request already exists for <branch>".
-            gh pr edit "$EXISTING" --repo "$REPO" --title "$TITLE" --body "$BODY"
-            echo "Draft fix updated: $EXISTING" >> "$GITHUB_STEP_SUMMARY"
-            echo "url=$EXISTING" >> "$GITHUB_OUTPUT"
-          else
-            URL=$(gh pr create --repo "$REPO" --head "$BRANCH" --base "$BASE" \
-              --title "$TITLE" --body "$BODY" --draft)
-            echo "Draft fix: $URL" >> "$GITHUB_STEP_SUMMARY"
-            echo "url=$URL" >> "$GITHUB_OUTPUT"
-            gh issue comment "$ISSUE" --repo "$REPO" --body "A draft fix is open for review: $URL"
-          fi
+        run: python3 "$RUNNER_TEMP/loop-fix.py" open
 
-      # The `merge` rung of the ladder. A repository that does not allow
-      # auto-merge is a configuration, not a failure: say so and leave the
-      # pull request a human can merge.
+      # The `merge` rung of the ladder: a repository that does not allow auto-merge is a configuration, not a failure.
       - name: Merge it when asked
         if: needs.fix.outputs.auto_merge == 'true'
         env:
@@ -688,23 +223,7 @@ jobs:
           REPO: ${{ github.repository }}
           ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
           PR: ${{ steps.open.outputs.url }}
-        run: |
-          set -euo pipefail
-          if [ "$(gh api "repos/$REPO" --jq '.allow_auto_merge')" != "true" ]; then
-            gh issue comment "$ISSUE" --repo "$REPO" --body "auto_merge is on, but this repository does not allow auto-merge (Settings → General → Allow auto-merge). The draft pull request stays for a human: $PR"
-            exit 0
-          fi
-          if [ "$(gh pr view "$PR" --repo "$REPO" --json isDraft -q .isDraft)" = "true" ]; then
-            if ! gh pr ready "$PR" --repo "$REPO"; then
-              gh issue comment "$ISSUE" --repo "$REPO" --body "auto_merge is on, but the draft could not be marked ready. The pull request stays for a human: $PR"
-              exit 0
-            fi
-          fi
-          if gh pr merge "$PR" --repo "$REPO" --squash --auto; then
-            gh issue comment "$ISSUE" --repo "$REPO" --body "Auto-merge is enabled; $PR merges when the checks pass."
-          else
-            gh issue comment "$ISSUE" --repo "$REPO" --body "auto_merge is on, but auto-merge could not be enabled (branch protection or a required check). The pull request is ready for a human: $PR"
-          fi
+        run: python3 "$RUNNER_TEMP/loop-fix.py" merge
 
   report-review-failure:
     name: Report a failed review
@@ -713,24 +232,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The script is code and it lives in one place: agents-market/github-workflows, at a ref that passed the consumer smoke test.
+      - name: Fetch the script
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://raw.githubusercontent.com/agents-market/github-workflows/${LOOP_GATE_REF}/scripts/loop-fix.py" \
+            -o "$RUNNER_TEMP/loop-fix.py"
+          python3 -m py_compile "$RUNNER_TEMP/loop-fix.py"
+
       - name: Tell the issue
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
           BRANCH: ${{ needs.fix.outputs.branch }}
-        run: |
-          set -euo pipefail
-          EXISTING=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open \
-            --json url -q '.[0].url // empty')
-          if [ -n "$EXISTING" ]; then
-            # The branch was force-pushed before the review ran, so the open
-            # pull request now shows this patch without a passing review. Say
-            # so; do not delete the branch under it.
-            gh issue comment "$ISSUE" --repo "$REPO" --body "The latest patch applied and its tests passed, but the AI review did not. The open draft pull request now carries that patch: $EXISTING"
-          else
-            gh issue comment "$ISSUE" --repo "$REPO" --body "The patch applied and the tests passed, but the AI review did not. No pull request was opened. The run is at ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
-            # The branch is not attached to a pull request; remove it so a
-            # later run does not trip over a stale one.
-            git push origin --delete "$BRANCH" 2>/dev/null || true
-          fi
+        run: python3 "$RUNNER_TEMP/loop-fix.py" report

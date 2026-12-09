@@ -105,6 +105,22 @@ jobs:
       - name: The gate refuses what it cannot prove
         run: python3 scripts/check-loop-gate.py
 
+      # The fix half of the loop moved out of `ai-issue-fix.yml` into
+      # `scripts/loop-fix.py`: the policy, the finding, the ceiling, the
+      # source files and the pull request text. Moving code is exactly the
+      # change that can quietly lose a rule, so the rules are checked here —
+      # without a network and without a token.
+      - name: The fix half keeps the rules it had inline
+        run: python3 scripts/check-loop-fix.py
+
+      # The review half moved out of `lazy-review-daily.yml` into
+      # `scripts/loop-review.py`: the model, the run, the summary and the
+      # dispatch. The answer is the last JSON object in the pipeline's output,
+      # not the first, and the headroom under the ceiling decides how many
+      # fixes may start.
+      - name: The review half keeps the rules it had inline
+        run: python3 scripts/check-loop-review.py
+
       # The gate writes one receipt per run, and the receipt is the only
       # record of what the loop produced. The stats script is what turns a
       # directory of them into the yield, and its arithmetic fails quietly:

@@ -8,6 +8,28 @@ Settings. Nobody could diff it, a fork did not carry it, and a review of "what
 will the bot do in this repository" required opening a browser. The file is
 the same values where they can be reviewed.
 
+## What the fix half does
+
+`ai-issue-fix.yml` is the fix half. A `lazy-review` issue appears in your
+repository; the workflow reads the finding out of it, asks `lazy-fix` for the
+smallest patch, applies the snippets, runs your tests, and opens a **draft**
+pull request. It never pushes to a branch a human owns. With `auto_merge` on it
+also marks the draft ready and lets the repository's own protection merge it.
+
+The autonomy ladder — one rung per step, not a pile of booleans:
+
+| Rung | What it means |
+|---|---|
+| `plan` | `lazy-review` decides what is wrong and files one issue per finding. Nothing changes code. |
+| `issue` | the issue is the unit of work; a human may edit or close it. |
+| `patch` | the workflow opens a draft pull request whose new test fails before the fix and passes after it. |
+| `merge` | `auto_merge` is on AND the repository allows auto-merge: the draft is marked ready and merges when the checks pass. If the repository does not allow it, the run says so in the issue and leaves the pull request for a human; it does not fail. |
+| `release` | a separate workflow; the fix half never tags or publishes. |
+
+The review is called explicitly: a pull request opened by `GITHUB_TOKEN` does
+not trigger the `pull_request` event, so a review that guards every other pull
+request would never run on that one.
+
 ## Where it sits
 
 ```
@@ -20,6 +42,41 @@ the same values where they can be reviewed.
 `ai-issue-fix.yml` reads the file at the start of the fix job. A value in the
 file wins over the same setting in a repository variable; a missing file
 changes nothing — the old variables still work.
+
+## The setup the fix half needs
+
+`workflows/ai-issue-fix.yml` is the file adopters paste. Before it runs, the
+repository needs three things:
+
+```
+secret  MINIMAX_API_KEY        the provider key when LAZY_FIX_PROVIDER=minimax
+secret  OPENROUTER_API_KEY     the provider key when LAZY_FIX_PROVIDER=openrouter
+secret  OPENCODE_API_KEY       the provider key when LAZY_FIX_PROVIDER=opencode
+variable LAZY_FIX_TEST_COMMAND how to run the tests, e.g. `npm test`
+```
+
+`LAZY_FIX_TEST_COMMAND` has no default on purpose: a fix with no test gate is
+not opened, and a wrong default is a gate that measures nothing. Everything
+else has one, and the policy file overrides any of them.
+
+The optional variables, and what they do:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `LAZY_FIX_SETUP_COMMAND` | empty | run before the tests, e.g. `npm ci` |
+| `LAZY_FIX_WORKING_DIR` | `.` | where the tests run |
+| `LAZY_FIX_TEST_GLOB` | `(^\|/)tests?/\|(^\|/)__tests__/` | the regex a new test path must match to run |
+| `LAZY_FIX_REQUIRE_TEST` | `true` | `false` lets a fix with no test become a pull request — for a docs or workflow repository |
+| `LAZY_FIX_MAX_OPEN_PRS` | `3` | the ceiling on open fix pull requests, `0` = unlimited |
+| `LAZY_FIX_AUTO_MERGE` | unset | `true` lets an issue-triggered run enable auto-merge; a manual dispatch's `auto_merge` input wins when it is true, and `autonomy: merge` in loop.yaml does the same |
+| `LAZY_FIX_REPO_CONTEXT` | empty | what the project is and the conventions to follow |
+| `LAZY_FIX_PROVIDER` | `minimax` | `minimax`, `openrouter` or `opencode`; `opencode` is the Go gateway (`/inference/go`) |
+| `LAZY_FIX_MODEL` | `MiniMax-M3` | a model the provider serves; with openrouter any id it routes, e.g. `anthropic/claude-3.5-sonnet` |
+| `AGENTSMARKET_CLI_VERSION` | `0.33.0` | pin the CLI; the default is the version the review half pins, so the two halves run one CLI |
+
+One repository setting has to be on, or the pull request is refused by
+GitHub: Settings → Actions → General → Workflow permissions → "Allow GitHub
+Actions to create and approve pull requests".
 
 ## The schema
 
