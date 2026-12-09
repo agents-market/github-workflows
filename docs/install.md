@@ -16,12 +16,21 @@ The ladder, one rung per step:
 
 ## Before you start
 
+- **A Node repository with a lockfile.** Node 22 + pnpm is what has been run
+  end to end. The setup steps are `actions/setup-node` and `corepack`, so a
+  Python or Go repository is a change to those steps, not a setting — start
+  from a Node one.
 - A test command that the fix can run: `pnpm test`, `pytest -q`, `go test ./...`.
   The gate depends on it, so it has to be the command you already trust.
 - A provider key. `MINIMAX_API_KEY` is what the reference install uses; any
   provider the pipelines support works.
 - Tests that are fast enough to run twice. The gate runs the suite on the patch
   and again on the old code; a 20-minute suite is a 40-minute fix.
+- The CLI, for the policy step: `npm i -g @agentsmarket/cli@0.33.0`, then
+  `agentsmarket init` once. `init` mints an identity and a key on the machine;
+  it holds no money and is only what the CLI uses to install a pipeline.
+  The workflows mint their own throwaway identity — you do not copy yours into
+  a secret.
 
 ## 1. Copy the two workflows
 

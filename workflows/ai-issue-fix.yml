@@ -48,7 +48,8 @@
 #   LAZY_FIX_REPO_CONTEXT  what the project is and the conventions to follow
 #   LAZY_FIX_PROVIDER      default `minimax`
 #   LAZY_FIX_MODEL         default `MiniMax-M3`
-#   AGENTSMARKET_CLI_VERSION  pin the CLI instead of `latest`
+#   AGENTSMARKET_CLI_VERSION  pin the CLI; the default is the version the
+#                          review half pins, so the two halves run one CLI
 #
 # One repository setting has to be on, or the pull request is refused by
 # GitHub: Settings → Actions → General → Workflow permissions → "Allow GitHub
@@ -86,7 +87,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  AGENTSMARKET_CLI_VERSION: ${{ vars.AGENTSMARKET_CLI_VERSION || 'latest' }}
+  AGENTSMARKET_CLI_VERSION: ${{ vars.AGENTSMARKET_CLI_VERSION || '0.33.0' }}
   LAZY_FIX_VERSION: '0.1.3'
   PROVIDER: ${{ vars.LAZY_FIX_PROVIDER || 'minimax' }}
   MODEL: ${{ vars.LAZY_FIX_MODEL || 'MiniMax-M3' }}
