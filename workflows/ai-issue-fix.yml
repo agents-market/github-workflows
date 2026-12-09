@@ -543,6 +543,12 @@ jobs:
           # runner's own temp lives beside the workspace, so use it.
           if run_env.get('RUNNER_TEMP'):
               run_env['TMPDIR'] = run_env['RUNNER_TEMP']
+          # The provider key is this workflow's, not the repository's. A test
+          # that asserts "no provider key is configured" fails when ours
+          # leaks in, and a test suite has no business reading it at all.
+          for leaked in ('MINIMAX_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY',
+                         'OPENROUTER_API_KEY', 'REPLICATE_API_TOKEN'):
+              run_env.pop(leaked, None)
           options = dict(cwd=WORK, shell=True, text=True, capture_output=True, timeout=1800,
                          env=run_env)
           setup = os.environ.get('SETUP_COMMAND', '').strip()
