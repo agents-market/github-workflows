@@ -376,6 +376,12 @@ jobs:
               revert()
               Path('/tmp/last-failure.json').write_text(json.dumps({'reason': reason, 'detail': detail[:4000]}))
               print(f'::warning::{reason}')
+              # The reason is one line and the detail is why it was true: a
+              # run that says only 'the setup command failed' cannot be
+              # debugged from the issue, and the log is the only place the
+              # command's own output survives.
+              if detail:
+                  print(detail[-4000:])
               sys.exit(1)
 
           def emit(name, value):
