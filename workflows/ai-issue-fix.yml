@@ -87,7 +87,7 @@ concurrency:
 
 env:
   AGENTSMARKET_CLI_VERSION: ${{ vars.AGENTSMARKET_CLI_VERSION || 'latest' }}
-  LAZY_FIX_VERSION: '0.1.2'
+  LAZY_FIX_VERSION: '0.1.3'
   PROVIDER: ${{ vars.LAZY_FIX_PROVIDER || 'minimax' }}
   MODEL: ${{ vars.LAZY_FIX_MODEL || 'MiniMax-M3' }}
   TEST_COMMAND: ${{ vars.LAZY_FIX_TEST_COMMAND }}
@@ -629,6 +629,21 @@ jobs:
               created.append(test_rel)
               test_edited = True
           if require_test and not test_edited:
+              # An existing path is the common mistake: the natural home for
+              # the test is the file that already tests this function. The
+              # caller will not replace a whole test file (the model may drop
+              # tests it did not mean to), so name the mistake instead of
+              # reporting "no test" and spending the second attempt blind.
+              if test_rel and test_body and (ROOT / test_rel).exists():
+                  fail(
+                      f'the test_path {test_rel} already exists — add the test inside it with an edit, or write a new file',
+                      json.dumps({
+                          'files': sorted(by_file),
+                          'test_path': test_rel,
+                          'test_content_chars': len(test_body),
+                          'require_test': require_test,
+                      }),
+                  )
               fail(
                   'the fix has no test',
                   json.dumps({
