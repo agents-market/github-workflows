@@ -215,7 +215,9 @@ def read_finding(body: str, labels: list[str]) -> tuple[dict | None, str]:
     # thing that has to be fixed, and a silent skip hides it.
     finding = json.loads(raw)
     if not isinstance(finding, dict):
-        return None, 'the finding block is not a mapping'
+        # A list or a string where the block should be is the writer's bug,
+        # not a finding to skip: fail the run the same way invalid JSON does.
+        raise ValueError('the finding block is not a mapping')
     for key in ('id', 'path', 'severity', 'title'):
         if not finding.get(key):
             return None, f'the finding block has no {key}'

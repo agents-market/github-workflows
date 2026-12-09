@@ -48,8 +48,8 @@ def strip_ansi(text: str) -> str:
     return ANSI.sub('', text)
 
 
-def last_answer(text: str, want: str = 'actions') -> dict | None:
-    """The last JSON object in the pipeline's output that carries `want`.
+def last_answer(text: str, want: tuple[str, ...] = ('actions',)) -> dict | None:
+    """The last JSON object in the pipeline's output that carries one of `want`.
 
     The pipeline prints its progress and then its answer, and the answer is
     the last JSON object in the stream — not the first, and not the last
@@ -66,7 +66,7 @@ def last_answer(text: str, want: str = 'actions') -> dict | None:
         except Exception:
             i = j + 1
             continue
-        if isinstance(obj, dict) and want in obj:
+        if isinstance(obj, dict) and any(key in obj for key in want):
             found = obj
 
 
@@ -190,6 +190,11 @@ def run() -> int:
         ], capture_output=True, text=True)
         # The output goes to the log and to the file the steps below read.
         print(done.stdout, end='')
+        if done.stderr:
+            # The old step redirected only stdout through `tee`: the provider's
+            # error stayed in the log, and it is the only thing that explains
+            # a failed attempt.
+            print(done.stderr, end='', file=sys.stderr)
         REVIEW_FILE.write_text(done.stdout)
         if done.returncode == 0:
             return 0
@@ -222,7 +227,7 @@ def summarize() -> int:
         write_summary(['No review output.'])
         return 0
     text = strip_ansi(REVIEW_FILE.read_text(errors='replace'))
-    answer = last_answer(text)
+    answer = last_answer(text, want=('actions', 'diff'))
     write_summary(summary_lines(answer))
     return 0
 

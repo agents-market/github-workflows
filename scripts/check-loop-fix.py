@@ -189,12 +189,19 @@ conventions: |
 
     @case('a malformed finding block fails the run')
     def _(tmp: Path) -> None:
-        broken = '<!-- agentsmarket-finding -->\n~~~~json\n{not json\n~~~~\n'
-        try:
-            loop_fix.read_finding(broken, ['agentsmarket-audit:x'])
-            check('a malformed finding block fails the run', False, 'no error')
-        except ValueError:
-            check('a malformed finding block fails the run', True)
+        bodies = [
+            '<!-- agentsmarket-finding -->\n~~~~json\n{not json\n~~~~\n',
+            # Valid JSON that is not a mapping: the old reader called
+            # `.get` on it and failed, and a silent skip would hide a broken
+            # body writer.
+            '<!-- agentsmarket-finding -->\n~~~~json\n[]\n~~~~\n',
+        ]
+        for broken in bodies:
+            try:
+                loop_fix.read_finding(broken, ['agentsmarket-audit:x'])
+                check('a malformed finding block fails the run', False, 'no error')
+            except ValueError:
+                check('a malformed finding block fails the run', True)
 
     @case('a finding without the required keys is refused')
     def _(tmp: Path) -> None:
