@@ -12,7 +12,8 @@
 #    finding is, what the class marker means, and what a finding that did not
 #    move does.
 # 4. Ephemeral agent identity, no AGENTSMARKET_PRIVATE_KEY. `init` mints a
-#    throwaway key before any network call; only MINIMAX_API_KEY is needed.
+#    throwaway key before any network call; only the provider's own key is
+#    needed — MINIMAX_API_KEY or OPENROUTER_API_KEY, whichever `provider:` names.
 # 5. Cost is labelled notional — local mode charges nothing, so bare, it reads
 #    as an invoice.
 #
@@ -59,14 +60,25 @@ on:
           keep testing the pipelines while a release is broken.'
         required: false
         type: string
-      model:
+      provider:
         description: >-
-          'LLM model for both pipelines. Default MiniMax-M3. MiniMax-M3.1-Flash
-          needs pipeline-action >= v0.4.15 and the adapter effort fix; keep M3
-          until that release is pinned.'
+          'minimax or openrouter. The caller must give that provider''s key as
+          a secret: MINIMAX_API_KEY for minimax, OPENROUTER_API_KEY for
+          openrouter. Default minimax, so a caller that says nothing reviews on
+          the reference provider. A missing key fails the step with the name of
+          the secret, before a pipeline run is spent.'
         required: false
         type: string
-        default: 'MiniMax-M3'
+        default: minimax
+      model:
+        description: >-
+          'LLM model for both pipelines. Unset takes the default of the
+          provider: MiniMax-M3 on minimax, minimax/minimax-m3 on openrouter —
+          so a caller with only an OpenRouter key sets nothing. M3.1-Flash needs
+          pipeline-action >= v0.4.15 and the adapter effort fix; keep M3 until
+          that release is pinned.'
+        required: false
+        type: string
       code_diff:
         description: >-
           'Review this diff instead of the one the pull request carries. Used
@@ -94,8 +106,13 @@ on:
         description: 'JSON list, one entry per pipeline: its slug, its status and its counts.'
         value: ${{ jobs.verdict.outputs.pipelines }}
     secrets:
+      # Both optional: which one is read is decided by `provider:`, and the
+      # step that decides it fails with the name of the missing secret. A
+      # repository that has only one provider's key is a valid caller.
       MINIMAX_API_KEY:
-        required: true
+        required: false
+      OPENROUTER_API_KEY:
+        required: false
   pull_request:
     branches: [main]
   # Also run on pushes to main: a push used to produce a run with zero jobs, so a
@@ -110,11 +127,15 @@ on:
         description: 'Install this CLI version instead of the newest. Unset installs the newest.'
         required: false
         type: string
-      model:
-        description: 'LLM model. Default MiniMax-M3; M3.1-Flash needs the effort fix and a newer action pin.'
+      provider:
+        description: 'minimax (default) or openrouter. The matching key secret must exist; a missing one fails the run with its name.'
         required: false
         type: string
-        default: 'MiniMax-M3'
+        default: minimax
+      model:
+        description: 'LLM model. Unset takes the provider default: MiniMax-M3 on minimax, minimax/minimax-m3 on openrouter. M3.1-Flash needs the effort fix and a newer action pin.'
+        required: false
+        type: string
 
 concurrency:
   group: ai-review-${{ github.event.pull_request.number || github.ref }}
@@ -248,10 +269,43 @@ jobs:
           # action's own `provider:`/`model:` inputs take them from this
           # step's output, so the two cannot disagree: the action registers
           # one provider, and a stage that asks for another one is refused.
-          PROVIDER: minimax
-          MODEL: ${{ inputs.model || 'MiniMax-M3' }}
+          #
+          # The model is left empty on purpose: its default belongs to the
+          # provider, and it is resolved below. A caller that has one key
+          # must not also have to name the model that provider carries.
+          PROVIDER: ${{ inputs.provider || 'minimax' }}
+          MODEL: ${{ inputs.model }}
+          MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
           set -euo pipefail
+          # The model and the key are one decision: the action registers one
+          # provider and refuses a stage that asks for another, so neither is
+          # resolved without the other. Both checks run before the diff is
+          # collected — a run without a key spends nothing and says why.
+          if [ -z "$MODEL" ]; then
+            case "$PROVIDER" in
+              minimax) MODEL=MiniMax-M3 ;;
+              openrouter) MODEL=minimax/minimax-m3 ;;
+            esac
+          fi
+          # The python below reads the model from the environment; a plain
+          # shell assignment is not exported to a child process.
+          export MODEL
+          # `_API_KEY` is derived from the provider name, which is the point:
+          # the message names the secret the caller has to add, not a hint.
+          case "$PROVIDER" in
+            minimax) KEY=$MINIMAX_API_KEY ;;
+            openrouter) KEY=$OPENROUTER_API_KEY ;;
+            *)
+              echo "::error::the provider '$PROVIDER' is not one of minimax, openrouter — it decides which key is read"
+              exit 1
+              ;;
+          esac
+          if [ -z "$KEY" ]; then
+            echo "::error::provider $PROVIDER needs the $(printf '%s' "$PROVIDER" | tr 'a-z' 'A-Z')_API_KEY secret"
+            exit 1
+          fi
           if [ -n "$PROVIDED" ]; then
             FULL="$PROVIDED"
           else
@@ -303,7 +357,10 @@ jobs:
         # release (0.6.1) replaces this SHA.
         uses: agents-market/pipeline-action@e19563bb643a42831237266bdab910f8286a1c7d # v0.6.0
         env:
+          # Both keys, always: the action picks the one `provider:` names. The
+          # step above already failed a run whose provider has no key.
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           INPUT_SEVERITY_THRESHOLD: ${{ matrix.pipeline.severity }}
         with:
           provider: ${{ steps.diff.outputs.provider }}
@@ -333,7 +390,10 @@ jobs:
         if: always() && steps.review.outcome == 'failure'
         uses: agents-market/pipeline-action@e19563bb643a42831237266bdab910f8286a1c7d # v0.6.0
         env:
+          # Both keys, always: the action picks the one `provider:` names. The
+          # step above already failed a run whose provider has no key.
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           INPUT_SEVERITY_THRESHOLD: ${{ matrix.pipeline.severity }}
         with:
           provider: ${{ steps.diff.outputs.provider }}

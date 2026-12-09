@@ -51,6 +51,12 @@ EXPRESSION = re.compile(r"\$\{\{[^}]*\}\}")
 GH_NEEDS_REPO = re.compile(r"\bgh\s+(pr|issue|label|release)\b")
 REPO_FLAG = re.compile(r"(--repo|-R)(\s|=)")
 
+# A reusable workflow reaches a secret through `${{ secrets.NAME }}` and can
+# only reach the ones it declared: a caller that passes an undeclared one fails
+# validation, and a declaration nobody reads is a secret a caller is told to
+# provide for nothing.
+SECRET_REF = re.compile(r"secrets\.([A-Za-z_][A-Za-z0-9_]*)")
+
 
 def check(path: pathlib.Path, spec: dict) -> list[str]:
     problems: list[str] = []
@@ -62,6 +68,13 @@ def check(path: pathlib.Path, spec: dict) -> list[str]:
             f"top-level `env:` is {type(env).__name__}, not a mapping — deleting the "
             f"last key leaves the key behind and Actions rejects the whole file"
         )
+
+    # 6. PyYAML loads the trigger key `on` as the boolean True, so `spec["on"]`
+    #    finds nothing and the secrets block has to be looked up both ways.
+    triggers = spec.get("on") if "on" in spec else spec.get(True)
+    call = triggers.get("workflow_call") if isinstance(triggers, dict) else None
+    declared = (call.get("secrets") or {}) if isinstance(call, dict) else None
+    referenced: dict[str, str] = {}
 
     for job_id, job in (spec.get("jobs") or {}).items():
         for index, step in enumerate(job.get("steps") or [], start=1):
@@ -108,6 +121,11 @@ def check(path: pathlib.Path, spec: dict) -> list[str]:
                 if problem:
                     problems.append(f"{where}: the `run:` block is not valid bash — {problem}")
 
+            # 6. the secret references this step makes, for the declaration
+            #    check below. The step is kept as the place in the message.
+            for name in SECRET_REF.findall(yaml.safe_dump(step)):
+                referenced.setdefault(name, where)
+
         # 5. a `gh` call needs a repository, and a job that never checks the
         #    repository out has none to work in.
         steps = job.get("steps") or []
@@ -127,6 +145,29 @@ def check(path: pathlib.Path, spec: dict) -> list[str]:
                             f"{where}: `gh {found.group(1)}` without --repo, in a job that "
                             f"never checks the repository out — gh has no repository to work in"
                         )
+
+        # 6. the job's own keys: a reusable workflow called with `secrets:`
+        #    reaches them here, one level above any step.
+        own_keys = {key: value for key, value in job.items() if key != "steps"}
+        for name in SECRET_REF.findall(yaml.safe_dump(own_keys)):
+            referenced.setdefault(name, f"{job_id} (job level)")
+
+    # 6. what a reusable workflow declares is exactly what it may read, both
+    #    ways: an undeclared read is a secret the caller cannot pass, and a
+    #    declaration nobody reads is a secret the caller is told to provide for
+    #    nothing.
+    if declared is not None:
+        for name, where in referenced.items():
+            if name not in declared:
+                problems.append(
+                    f"{where}: `secrets.{name}` is not declared under "
+                    f"`on.workflow_call.secrets`, so a caller cannot pass it"
+                )
+        for name in declared:
+            if name not in referenced:
+                problems.append(
+                    f"`on.workflow_call.secrets` declares {name}, and no job or step reads it"
+                )
 
     return problems
 
