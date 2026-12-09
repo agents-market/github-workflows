@@ -430,10 +430,17 @@ jobs:
               sent = set()
           analyzed_file = clean_rel(analysis.get('file'))
           target_rel = analyzed_file if analyzed_file in sent else source_rel
+          # The finding's own line range is anchored to the quote it carries;
+          # the analysis line is the model's estimate and drifts by a few
+          # lines between two calls. When the fix is in the quoted file, the
+          # quoted range is the check. When it is in another file (finding
+          # #419: quoted from inputs.ts, fixed in action.yml), the finding
+          # has no line to check and the file is the constraint.
           try:
-              analyzed_line = int(analysis.get('line')) if analysis.get('line') else None
+              finding_start = int(finding.get('start_line')) if finding.get('start_line') else None
+              finding_end = int(finding.get('end_line')) if finding.get('end_line') else None
           except (TypeError, ValueError):
-              analyzed_line = None
+              finding_start = finding_end = None
           spans, changed_lines = [], []
           by_file = {}
           for edit in edits:
@@ -480,10 +487,11 @@ jobs:
 
           if not any(rel == target_rel for rel, _, _ in spans):
               fail(f'no edit touches the file the analysis names ({target_rel})')
-          if analyzed_line and not any(
-              rel == target_rel and start <= analyzed_line <= end for rel, start, end in spans
+          if target_rel == source_rel and finding_start and not any(
+              rel == source_rel and start <= finding_end and finding_start <= end
+              for rel, start, end in spans
           ):
-              fail(f'the edit does not change the analyzed line {analyzed_line}')
+              fail(f'the edit does not touch the lines the finding quotes ({finding_start}-{finding_end})')
           meaningful = [line.strip() for line in changed_lines if line.strip()]
           if meaningful and all(
               line.startswith(('import ', '//', '/*', '*', '*/')) for line in meaningful
