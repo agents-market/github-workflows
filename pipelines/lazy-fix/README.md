@@ -1,6 +1,6 @@
 ---
 name: lazy-fix
-version: 0.1.3
+version: 0.1.4
 description: 'Turns one review finding into one mechanical patch and, when asked, a test — the exact old snippet and its replacement, for the caller to apply. Knows nothing about GitHub.'
 license: MIT
 author: agentsmarket-team
@@ -51,7 +51,7 @@ inventing a patch.
 | `repo_context` | string (0..4000 chars) | `""` | What the project is, the conventions, how tests are run |
 | `require_test` | boolean | `true` | Whether a fix without a test may become a pull request |
 | `max_files` | integer | `2` | How many files one fix may touch |
-| `provider` | enum | `minimax` | `minimax` / `openrouter` / `openai` / `anthropic` / `replicate` |
+| `provider` | enum | `minimax` | `minimax` / `openrouter` / `opencode` / `openai` / `anthropic` / `replicate` |
 | `model` | string | `MiniMax-M3` | The model for this run — must be one the chosen provider carries |
 
 `max_files` is 2 for a reason: a behaviour change that an existing test
@@ -115,6 +115,10 @@ agentsmarket pipeline install lazy-fix
 environment. The provider is the `provider` input and the model is the
 `model` input — `minimax` and `MiniMax-M3` by default.
 
+`opencode` is the Go gateway (`OPENCODE_API_KEY`, models such as
+`deepseek-v4.1-flash` and `minimax-m3`); `openrouter` takes one key for both
+halves of the loop.
+
 ## Usage in GitHub Actions
 
 ```yaml
@@ -136,6 +140,16 @@ The reference wiring is `workflows/ai-issue-fix.yml` in
 `agents-market/github-workflows`: it reads a `lazy-review` issue, runs this
 pipeline, applies the edits, runs the tests, and opens a draft pull request.
 
+## Test findings
+
+A finding whose `category` is `test` says a behaviour is not asserted. The
+patch is green before it is offered, so the test has to fail on the code as it
+is now — which means the same patch carries the fix the missing test exposes.
+A patch that only adds or edits tests changes no behaviour and is refused by
+the caller. When the code already behaves correctly, a test would be green on
+the old code; the analysis says `fixable: false` instead of spending an
+attempt.
+
 ## What it will not do
 
 - **It does not invent a file.** If the finding points at code that was not
@@ -145,6 +159,9 @@ pipeline, applies the edits, runs the tests, and opens a draft pull request.
 - **It does not open anything.** No token, no branch, no pull request.
 - **It does not raise its own ceiling.** `max_files` bounds the diff; a fix
   that needs more files is out of scope for this version.
+- **It does not open a test-only pull request.** A test that passes on the old
+  code guards nothing, so a finding that only asks for coverage is answered
+  with `fixable: false`, not with a patch.
 
 ## Pricing
 
