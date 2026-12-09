@@ -77,6 +77,22 @@ on:
           run that says so.'
         required: false
         type: string
+    outputs:
+      review_status:
+        description: 'passed | failed | missing — whether the review completed, and what its own gate said.'
+        value: ${{ jobs.verdict.outputs.status }}
+      review_finding_counts:
+        description: 'JSON object of severity → count, merged over the pipelines that ran.'
+        value: ${{ jobs.verdict.outputs.finding_counts }}
+      review_max_severity:
+        description: 'The worst severity the review found, or an empty string when it found none.'
+        value: ${{ jobs.verdict.outputs.max_severity }}
+      review_ref:
+        description: 'The commit the review ran against.'
+        value: ${{ jobs.verdict.outputs.ref }}
+      review_pipelines:
+        description: 'JSON list, one entry per pipeline: its slug, its status and its counts.'
+        value: ${{ jobs.verdict.outputs.pipelines }}
     secrets:
       MINIMAX_API_KEY:
         required: true
@@ -307,6 +323,76 @@ jobs:
           inputs_json: ${{ steps.diff.outputs.inputs_json }}
           context_mode: diff
           pipeline_file: ${{ steps.install.outputs.path }}
+
+      # The verdict, machine-readable. A caller that gates on this job's exit
+      # code gates on a crash, not on a finding: the job fails when the
+      # pipeline fails, and passes when the pipeline reports a critical
+      # finding. "The review ran" and "the diff is clean" are two different
+      # claims, and only the second one is a gate.
+      #
+      # The counts are counted by code, from the same array that produces the
+      # inline comments — never by the model. A model that counts a list it is
+      # writing gets it wrong, and we measured it: one run in ten said
+      # "8 findings" over ten.
+      - name: Write the verdict
+        if: always()
+        continue-on-error: true
+        env:
+          SLUG: ${{ matrix.pipeline.slug }}
+          STATUS: ${{ steps.review_retry.outputs.status || steps.review.outputs.status }}
+          MAX_SEVERITY: ${{ steps.review_retry.outputs.max_severity || steps.review.outputs.max_severity }}
+          FAILED_COUNT: ${{ steps.review_retry.outputs.failed_count || steps.review.outputs.failed_count }}
+          COUNTS: ${{ steps.review_retry.outputs.findings_count_json || steps.review.outputs.findings_count_json }}
+          REF: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+
+          def number(name):
+              try:
+                  return int(os.environ.get(name) or 0)
+              except ValueError:
+                  return 0
+
+          counts = {}
+          try:
+              parsed = json.loads(os.environ.get('COUNTS') or '')
+          except ValueError:
+              parsed = {}
+          if isinstance(parsed, dict):
+              for severity, found in parsed.items():
+                  try:
+                      counts[str(severity)] = int(found)
+                  except (TypeError, ValueError):
+                      continue
+
+          verdict = {
+              'pipeline': os.environ.get('SLUG', ''),
+              'status': os.environ.get('STATUS') or '',
+              'max_severity': os.environ.get('MAX_SEVERITY') or None,
+              'failed_count': number('FAILED_COUNT'),
+              'finding_counts': counts,
+              'ref': os.environ.get('REF') or None,
+          }
+          with open(f"/tmp/verdict-{verdict['pipeline']}.json", 'w') as handle:
+              json.dump(verdict, handle, indent=2)
+          print(f"verdict: {json.dumps(verdict)}")
+          PY
+
+      # One artifact per pipeline. A matrix job's outputs collapse to whichever
+      # matrix job finished last, and the security audit and the style review
+      # do not finish together — so the two pipelines cannot both be read from
+      # the outputs. The artifact is what the verdict job reads.
+      - name: Upload the verdict
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: review-verdict-${{ matrix.pipeline.slug }}
+          path: /tmp/verdict-${{ matrix.pipeline.slug }}.json
+          if-no-files-found: ignore
+          retention-days: 30
 
       # The exemption above is only safe if it is not silent. On a push there is no
       # PR to comment on, so the record goes in the job summary — a run that did not
@@ -669,3 +755,87 @@ jobs:
             } catch (e) {
               core.setFailed(`summary comment: ${e.message}`);
             }
+
+  # The verdict of the whole review: the pipelines merged into one answer.
+  #
+  # It is a job of its own because a matrix job's outputs collapse to
+  # whichever matrix job finished last. The security audit and the style
+  # review do not finish together, and a gate that reads one of them reads a
+  # coin toss.
+  #
+  # `missing` is a first-class answer: a review that did not complete is not
+  # a clean review, and a caller that cannot tell the two apart is exactly
+  # the bug this verdict exists to remove.
+  verdict:
+    name: The verdict of the review
+    needs: review
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      status: ${{ steps.aggregate.outputs.status }}
+      finding_counts: ${{ steps.aggregate.outputs.finding_counts }}
+      max_severity: ${{ steps.aggregate.outputs.max_severity }}
+      ref: ${{ steps.aggregate.outputs.ref }}
+      pipelines: ${{ steps.aggregate.outputs.pipelines }}
+    steps:
+      - name: Download the verdicts
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: review-verdict-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/verdicts
+
+      - name: Merge the verdicts
+        id: aggregate
+        env:
+          VERDICT_DIR: ${{ runner.temp }}/verdicts
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, os
+
+          RANK = {'critical': 4, 'high': 3, 'medium': 2, 'low': 1}
+
+          verdicts = []
+          for path in sorted(glob.glob(os.path.join(os.environ['VERDICT_DIR'], '*.json'))):
+              try:
+                  with open(path) as handle:
+                      verdicts.append(json.load(handle))
+              except (OSError, ValueError):
+                  continue
+
+          counts = {}
+          for verdict in verdicts:
+              for severity, found in (verdict.get('finding_counts') or {}).items():
+                  try:
+                      counts[str(severity)] = counts.get(str(severity), 0) + int(found)
+                  except (TypeError, ValueError):
+                      continue
+
+          worst = max((RANK[s] for s, n in counts.items() if n and s in RANK), default=0)
+          max_severity = next((s for s in sorted(RANK, key=RANK.get, reverse=True) if counts.get(s)), '')
+          if not verdicts:
+              status = 'missing'
+          elif any(v.get('status') == 'failed' for v in verdicts):
+              status = 'failed'
+          else:
+              status = 'passed'
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as handle:
+              handle.write(f'status={status}\n')
+              handle.write(f'finding_counts={json.dumps(counts, sort_keys=True)}\n')
+              handle.write(f'max_severity={max_severity}\n')
+              handle.write(f"ref={next((v.get('ref') for v in verdicts if v.get('ref')), '')}\n")
+              handle.write('pipelines=' + json.dumps([
+                  {
+                      'pipeline': v.get('pipeline'),
+                      'status': v.get('status'),
+                      'max_severity': v.get('max_severity'),
+                      'finding_counts': v.get('finding_counts') or {},
+                  }
+                  for v in verdicts
+              ]) + '\n')
+          print(f"verdict: {status} — {json.dumps(counts, sort_keys=True)} — worst rank {worst}")
+          PY
