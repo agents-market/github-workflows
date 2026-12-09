@@ -418,7 +418,18 @@ jobs:
                   rel = rel[2:]
               return rel.lstrip('/')
 
+          # The finding's `path` is where the reviewer saw the problem; the
+          # analysis says where the fault is. They differ when the fix belongs
+          # in the file that *causes* it — finding #419 is quoted from
+          # inputs.ts and fixed by dropping two defaults in action.yml — and a
+          # patch that edits the right file was rejected as off-target.
           source_rel = clean_rel(finding.get('path'))
+          try:
+              sent = set(json.loads(Path('/tmp/lazy-fix-inputs.json').read_text())['source_files'])
+          except (OSError, ValueError, KeyError):
+              sent = set()
+          analyzed_file = clean_rel(analysis.get('file'))
+          target_rel = analyzed_file if analyzed_file in sent else source_rel
           try:
               analyzed_line = int(analysis.get('line')) if analysis.get('line') else None
           except (TypeError, ValueError):
@@ -467,10 +478,10 @@ jobs:
               applied.append(rel)
               spans.extend((rel, start, end) for _, _, _, _, start, end in planned)
 
-          if not any(rel == source_rel for rel, _, _ in spans):
-              fail(f'no edit touches the file the finding points at ({source_rel})')
+          if not any(rel == target_rel for rel, _, _ in spans):
+              fail(f'no edit touches the file the analysis names ({target_rel})')
           if analyzed_line and not any(
-              rel == source_rel and start <= analyzed_line <= end for rel, start, end in spans
+              rel == target_rel and start <= analyzed_line <= end for rel, start, end in spans
           ):
               fail(f'the edit does not change the analyzed line {analyzed_line}')
           meaningful = [line.strip() for line in changed_lines if line.strip()]
