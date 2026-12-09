@@ -55,7 +55,10 @@ env:
   # Empty installs the current `lazy-review`; a version pins it.
   LAZY_REVIEW_VERSION: '1.6.0'
   ADAPTER: opencode@1.1.0
-  MODEL: minimax/MiniMax-M3
+  # `provider/model`. The default is the reference install; `openrouter`
+  # takes any model id behind it (e.g. openrouter/anthropic/claude-3.5-sonnet)
+  # and is configured by the step below.
+  MODEL: ${{ vars.LAZY_REVIEW_MODEL || 'minimax/MiniMax-M3' }}
   # The adapter needs the agent CLI on PATH. The version is the one the
   # adapter was written against.
   OPENCODE_VERSION: '2.4.3'
@@ -105,25 +108,60 @@ jobs:
       - name: Configure the model
         env:
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          MODEL: ${{ env.MODEL }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import json, os, pathlib
 
+          model = os.environ['MODEL']
+          if '/' not in model:
+              print(f'::error::LAZY_REVIEW_MODEL must be <provider>/<model>, got {model!r}')
+              raise SystemExit(1)
+          provider_name = model.split('/', 1)[0]
           path = pathlib.Path(os.environ['TMPDIR']) / 'opencode.json'
           path.parent.mkdir(parents=True, exist_ok=True)
           config = json.loads(path.read_text()) if path.exists() else {}
           config.setdefault('$schema', 'https://opencode.ai/config.json')
-          provider = config.setdefault('provider', {}).setdefault('minimax', {})
-          provider['npm'] = '@ai-sdk/anthropic'
-          options = provider.setdefault('options', {})
-          options['baseURL'] = 'https://api.minimax.io/anthropic/v1'
-          options['apiKey'] = os.environ['MINIMAX_API_KEY']
-          provider.setdefault('models', {}).setdefault('MiniMax-M3', {
-              'name': 'MiniMax-M3',
-              'limit': {'context': 1_000_000, 'input': 276_000, 'output': 64_000},
-          })
+          providers = config.setdefault('provider', {})
+
+          if provider_name == 'minimax':
+              key = os.environ.get('MINIMAX_API_KEY', '')
+              if not key:
+                  print('::error::LAZY_REVIEW_MODEL asks for minimax; set the MINIMAX_API_KEY secret')
+                  raise SystemExit(1)
+              provider = providers.setdefault('minimax', {})
+              provider['npm'] = '@ai-sdk/anthropic'
+              options = provider.setdefault('options', {})
+              options['baseURL'] = 'https://api.minimax.io/anthropic/v1'
+              options['apiKey'] = key
+              provider.setdefault('models', {}).setdefault('MiniMax-M3', {
+                  'name': 'MiniMax-M3',
+                  'limit': {'context': 1_000_000, 'input': 276_000, 'output': 64_000},
+              })
+          elif provider_name == 'openrouter':
+              key = os.environ.get('OPENROUTER_API_KEY', '')
+              if not key:
+                  print('::error::LAZY_REVIEW_MODEL asks for openrouter; set the OPENROUTER_API_KEY secret')
+                  raise SystemExit(1)
+              provider = providers.setdefault('openrouter', {})
+              provider['npm'] = '@openrouter/ai-sdk-provider'
+              provider.setdefault('options', {})['apiKey'] = key
+              # OpenCode refuses a model its catalog does not know. The whole
+              # id after the provider is an OpenRouter model id, and the map
+              # below is what makes it resolvable.
+              model_name = model.split('/', 1)[1]
+              provider.setdefault('models', {}).setdefault(model_name, {'name': model_name})
+          else:
+              print(
+                  f'::error::LAZY_REVIEW_MODEL names provider {provider_name!r}; '
+                  'this workflow configures minimax and openrouter'
+              )
+              raise SystemExit(1)
+
           path.write_text(json.dumps(config, indent=2))
+          print(f'model: {model} (provider {provider_name})')
           PY
 
       - name: Install the agentsmarket CLI
@@ -170,6 +208,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           AGENTSMARKET_AUDIT_JOURNAL_DIR: ${{ runner.temp }}/agentsmarket-journal
           SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || '' }}
           MIN_SEVERITY: ${{ github.event_name == 'workflow_dispatch' && inputs.min_severity || '' }}

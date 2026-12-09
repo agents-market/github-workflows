@@ -22,7 +22,8 @@
 # Copy this file to `.github/workflows/ai-issue-fix.yml` in your repository
 # and set, in Settings → Secrets and variables → Actions:
 #
-#   secret  MINIMAX_API_KEY        the provider key
+#   secret  MINIMAX_API_KEY        the provider key when LAZY_FIX_PROVIDER=minimax
+#   secret  OPENROUTER_API_KEY     the provider key when LAZY_FIX_PROVIDER=openrouter
 #   variable LAZY_FIX_TEST_COMMAND how to run the tests, e.g. `npm test`
 #
 # Or write `.agentsmarket/loop.yaml` — `lazy-init` produces one — and let the
@@ -46,8 +47,10 @@
 #                          wins when it is true. `autonomy: merge` in
 #                          loop.yaml does the same, and is the file'd form.
 #   LAZY_FIX_REPO_CONTEXT  what the project is and the conventions to follow
-#   LAZY_FIX_PROVIDER      default `minimax`
-#   LAZY_FIX_MODEL         default `MiniMax-M3`
+#   LAZY_FIX_PROVIDER      `minimax` (default) or `openrouter`
+#   LAZY_FIX_MODEL         a model the provider serves. `MiniMax-M3` by
+#                          default; with openrouter any id it routes,
+#                          e.g. `anthropic/claude-3.5-sonnet`
 #   AGENTSMARKET_CLI_VERSION  pin the CLI; the default is the version the
 #                          review half pins, so the two halves run one CLI
 #
@@ -752,6 +755,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
           TEST_COMMAND: ${{ steps.policy.outputs.test_command || env.TEST_COMMAND }}
           SETUP_COMMAND: ${{ steps.policy.outputs.setup_command || env.SETUP_COMMAND }}
