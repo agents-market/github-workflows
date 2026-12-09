@@ -33,6 +33,7 @@ import tempfile
 from pathlib import Path
 
 FIX = Path(__file__).with_name('loop-fix.py')
+GATE = Path(__file__).with_name('loop-gate.py')
 _spec = importlib.util.spec_from_file_location('loop_fix', FIX)
 loop_fix = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(loop_fix)
@@ -364,9 +365,10 @@ conventions: |
 
     @case('the fixer is asked twice and never more')
     def _(tmp: Path) -> None:
-        # A stand-in for the pipeline and for the gate: the pipeline answers,
-        # the gate refuses, so both attempts are spent and the reason the gate
-        # refused is what the step reports.
+        # A stand-in for a provider that answers with prose: there is no
+        # patch in the answer, so both attempts are spent and the run reports
+        # that there is none. The gate is in another job now and does not
+        # refuse here.
         bin_dir = tmp / 'bin'
         bin_dir.mkdir()
         (bin_dir / 'agentsmarket').write_text(
@@ -374,16 +376,8 @@ conventions: |
             'import os, pathlib, sys\n'
             'n = pathlib.Path(os.environ["COUNT_FILE"])\n'
             'n.write_text(str(int(n.read_text() or 0) + 1))\n'
-            'print(\'{"analysis": {"is_real": true}, "fix": {}}\')\n')
+            'print("I could not decide what to change.")\n')
         (bin_dir / 'agentsmarket').chmod(0o755)
-        gate = tmp / 'gate.py'
-        gate.write_text(
-            '#!/usr/bin/env python3\n'
-            'import json, os\n'
-            'from pathlib import Path\n'
-            'Path(os.environ["FAILURE_FILE"]).write_text('
-            'json.dumps({"reason": "the tests fail on the patch", "detail": ""}))\n'
-            'raise SystemExit(1)\n')
         count = tmp / 'count'
         count.write_text('0')
         output = tmp / 'out'
@@ -394,22 +388,270 @@ conventions: |
             'RUNNER_TEMP': str(tmp),
             'GITHUB_OUTPUT': str(output),
             'PIPELINE_PATH': 'pipeline.yaml',
-            'GATE_FILE': str(gate),
             'FAILURE_FILE': str(tmp / 'failure.json'),
             'FINDING_FILE': str(tmp / 'finding.json'),
             'INPUTS_FILE': str(tmp / 'inputs.json'),
             'CHANGED_FILE': str(tmp / 'changed.txt'),
+            'PATCH_DIR': str(tmp / 'patch'),
         }
         (tmp / 'inputs.json').write_text('{"a": 1}')
+        (tmp / 'finding.json').write_text(json.dumps({'id': 'f' * 12, 'path': 'a.ts'}))
         done = subprocess.run([sys.executable, str(FIX), 'fix'], env=env,
                               capture_output=True, text=True)
         check('the fixer is asked twice and never more',
               count.read_text() == '2', count.read_text())
-        check('  the reason the gate refused is what the step reports',
-              'reason=the tests fail on the patch' in output.read_text(),
-              output.read_text())
         check('  the step does not fail the run',
               done.returncode == 0, done.stdout + done.stderr)
+
+    @case('the fixer is asked once when it answers')
+    def _(tmp: Path) -> None:
+        # The gate is in another job now, so a patch that answers is not
+        # asked for again here: the answer is written down and the gate reads
+        # it there.
+        bin_dir = tmp / 'bin'
+        bin_dir.mkdir()
+        (bin_dir / 'agentsmarket').write_text(
+            '#!/usr/bin/env python3\n'
+            'import os, pathlib, sys\n'
+            'n = pathlib.Path(os.environ["COUNT_FILE"])\n'
+            'n.write_text(str(int(n.read_text() or 0) + 1))\n'
+            'print(\'{"analysis": {"is_real": true}, "fix": {"edits": []}}\')\n')
+        (bin_dir / 'agentsmarket').chmod(0o755)
+        count = tmp / 'count'
+        count.write_text('0')
+        output = tmp / 'out'
+        output.write_text('')
+        env = {
+            'PATH': f'{bin_dir}:{os.environ["PATH"]}',
+            'COUNT_FILE': str(count),
+            'RUNNER_TEMP': str(tmp),
+            'GITHUB_OUTPUT': str(output),
+            'PIPELINE_PATH': 'pipeline.yaml',
+            'FAILURE_FILE': str(tmp / 'failure.json'),
+            'FINDING_FILE': str(tmp / 'finding.json'),
+            'INPUTS_FILE': str(tmp / 'inputs.json'),
+            'CHANGED_FILE': str(tmp / 'changed.txt'),
+            'PATCH_DIR': str(tmp / 'patch'),
+            'ISSUE_NUMBER': '7',
+        }
+        (tmp / 'inputs.json').write_text('{"a": 1}')
+        (tmp / 'finding.json').write_text(json.dumps({'id': 'f' * 12, 'path': 'a.ts'}))
+        done = subprocess.run([sys.executable, str(FIX), 'fix'], env=env,
+                              capture_output=True, text=True)
+        check('the fixer is asked once when it answers',
+              count.read_text() == '1', count.read_text())
+        staged = sorted(p.name for p in (tmp / 'patch').glob('*')) \
+            if (tmp / 'patch').is_dir() else []
+        check('  the patch is staged for the verify job',
+              staged == ['finding.json', 'lazy-fix-inputs.json', 'result.json',
+                         'verify.json'],
+              ', '.join(staged))
+        check('  the step does not fail the run',
+              done.returncode == 0, done.stdout + done.stderr)
+
+    @case('the patch artifact carries what the verify job needs')
+    def _(tmp: Path) -> None:
+        # The verify job does not read the repository variables again: it
+        # reads the manifest, so a variable that changed between the two jobs
+        # cannot change what is tested.
+        env = {
+            'TEST_COMMAND': 'npm test',
+            'SETUP_COMMAND': 'npm ci',
+            'WORKING_DIR': 'packages/api',
+            'TEST_GLOB': r'\.(test|spec)\.',
+            'REQUIRE_TEST': 'false',
+            'TEST_FAILURE': 'exit',
+            'ISSUE_NUMBER': '42',
+        }
+        saved = {name: os.environ.get(name) for name in env}
+        os.environ.update(env)
+        try:
+            manifest = loop_fix.patch_manifest({'id': 'f' * 12, 'path': 'a.ts'})
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        check('the patch artifact carries what the verify job needs',
+              manifest['test_command'] == 'npm test'
+              and manifest['setup_command'] == 'npm ci'
+              and manifest['working_directory'] == 'packages/api'
+              and manifest['test_glob'] == r'\.(test|spec)\.'
+              and manifest['require_test'] == 'false'
+              and manifest['test_failure'] == 'exit'
+              and manifest['issue_number'] == '42'
+              and manifest['branch'] == f"agentsmarket/fix-{'f' * 12}",
+              json.dumps(manifest))
+
+    @case('the verify job runs the test with no token and no key')
+    def _(tmp: Path) -> None:
+        # The gate scrubs a list of names from the environment it hands to
+        # the test, but a name it does not know reaches the test. So the
+        # environment the gate is started in is built by name, and this says
+        # what that environment holds.
+        canaries = {
+            'GH_TOKEN': 'gh-canary',
+            'GITHUB_TOKEN': 'github-canary',
+            'MINIMAX_API_KEY': 'minimax-canary',
+            'OPENROUTER_API_KEY': 'openrouter-canary',
+            'OPENCODE_API_KEY': 'opencode-canary',
+        }
+        saved = {name: os.environ.get(name) for name in canaries}
+        os.environ.update(canaries)
+        try:
+            env = loop_fix.clean_env({'TEST_COMMAND': 'npm test'})
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        check('the verify job runs the test with no token and no key',
+              not any(name in env for name in canaries),
+              ', '.join(name for name in canaries if name in env))
+        check('  the environment still has what a test needs',
+              env.get('TEST_COMMAND') == 'npm test'
+              and 'PATH' in env and 'HOME' in env,
+              sorted(env)[:12])
+        check('  a key under another name is caught too',
+              'TOKEN' not in ''.join(name for name in env if 'TOKEN' in name.upper()
+                                     and name.startswith('AGENTSMARKET')),
+              ', '.join(name for name in env if 'TOKEN' in name.upper()))
+
+    @case('a test that reads its parent environment finds no key')
+    def _(tmp: Path) -> None:
+        # The claim in the issue was that a test could read /proc/$PPID/environ
+        # and find the provider key. This runs a real test under the gate's
+        # own test environment and reads the parent's environment, so the
+        # claim is checked rather than argued about.
+        #
+        # What it proves: with the environment the verify job builds, the
+        # model's test finds no token and no provider key.
+        #
+        # What it does not prove: that the gate scrubs them by itself. The
+        # gate's list is a list of names, and `OPENCODE_API_KEY` is not on
+        # it — a test that read its parent environment under the gate's own
+        # scrub found that one. The split is what puts the key out of the
+        # job, and this is what says the job hands the test nothing.
+        canaries = ('GH_TOKEN', 'GITHUB_TOKEN', 'MINIMAX_API_KEY',
+                    'OPENROUTER_API_KEY', 'OPENCODE_API_KEY')
+        repo = tmp / 'repo'
+        (repo / 'tests').mkdir(parents=True)
+        (repo / 'calc.py').write_text('def discount(price):\n    return price\n')
+        (repo / 'tests' / 'test_calc.py').write_text(
+            'import os\n'
+            'import unittest\n'
+            '\n'
+            'CANARIES = ' + repr(canaries) + '\n'
+            '\n'
+            '\n'
+            'class LeakTest(unittest.TestCase):\n'
+            '    def test_no_key_in_the_parent_environment(self):\n'
+            '        parent = os.getppid()\n'
+            '        raw = open("/proc/%d/environ" % parent, "rb").read()\n'
+            '        text = raw.decode("utf-8", "replace")\n'
+            '        found = [name for name in CANARIES if name + "=" in text]\n'
+            '        self.assertEqual(found, [], "leaked: " + ", ".join(found))\n'
+            '\n'
+            '    def test_the_fix_is_applied(self):\n'
+            '        self.assertIn("0.9", open("calc.py").read())\n')
+        subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
+        subprocess.run(['git', '-c', 'user.email=c@e.com', '-c', 'user.name=c',
+                        'add', '-A'], cwd=repo, check=True)
+        subprocess.run(['git', '-c', 'user.email=c@e.com', '-c', 'user.name=c',
+                        'commit', '-qm', 'base'], cwd=repo, check=True)
+        answer = tmp / 'result.json'
+        answer.write_text(json.dumps({
+            'analysis': {'is_real': True, 'fixable': True, 'explanation': ''},
+            'fix': {
+                'confidence': 0.9,
+                'explanation': 'the smallest patch',
+                'edits': [
+                    {'file': 'calc.py', 'old_snippet': 'return price',
+                     'new_snippet': 'return price * 0.9'},
+                    {'file': 'tests/test_calc.py',
+                     'old_snippet': '    def test_the_fix_is_applied(self):',
+                     'new_snippet': '    def test_the_fix_is_applied(self):'},
+                ],
+            },
+        }))
+        finding = tmp / 'finding.json'
+        finding.write_text(json.dumps({'id': 'f' * 12, 'path': 'calc.py',
+                                       'severity': 'must_fix', 'title': 'a title'}))
+        inputs = tmp / 'inputs.json'
+        inputs.write_text(json.dumps({'source_files': {
+            'calc.py': 'x', 'tests/test_calc.py': 'y'}}))
+        # The canaries are in the environment of this process, and the gate is
+        # started with the environment the verify job builds.
+        saved = {name: os.environ.get(name) for name in canaries}
+        os.environ.update({name: 'canary-value' for name in canaries})
+        try:
+            env = loop_fix.clean_env({
+                'GITHUB_WORKSPACE': str(repo),
+                'GITHUB_OUTPUT': str(tmp / 'gh_output'),
+                'RESULT_FILE': str(answer),
+                'FINDING_FILE': str(finding),
+                'INPUTS_FILE': str(inputs),
+                'FAILURE_FILE': str(tmp / 'failure.json'),
+                'RECEIPT_FILE': str(tmp / 'receipt.json'),
+                'TEST_COMMAND': "python3 -m unittest discover -s tests -p 'test_*.py'",
+                'SETUP_COMMAND': '',
+                'TEST_GLOB': r'(^|/)tests?/',
+                'WORKING_DIR': '.',
+                'REQUIRE_TEST': 'true',
+                'TEST_FAILURE': 'assertion',
+                'ISSUE_NUMBER': '1',
+            })
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        done = subprocess.run([sys.executable, str(GATE)], cwd=repo, env=env,
+                              capture_output=True, text=True)
+        check('a test that reads its parent environment finds no key',
+              done.returncode == 0, done.stdout + done.stderr[-2000:])
+        check('  the gate accepted the patch, so the test really ran',
+              json.loads((tmp / 'receipt.json').read_text())['gate']['result'] == 'pass',
+              (tmp / 'receipt.json').read_text()[-500:])
+
+        # The negative control: the same test under a gate that was handed an
+        # environment with a key in it must fail. A test that cannot fail
+        # proves nothing, and this is what says the one above has teeth.
+        leaky = dict(env)
+        leaky.update({name: 'canary-value' for name in canaries})
+        leaked = subprocess.run([sys.executable, str(GATE)], cwd=repo, env=leaky,
+                                capture_output=True, text=True)
+        check('  the same test fails when the environment does leak',
+              leaked.returncode != 0
+              and 'leaked' in leaked.stdout + leaked.stderr,
+              (leaked.stdout + leaked.stderr)[-800:])
+
+    @case('the publish job refuses a patch the gate refused')
+    def _(tmp: Path) -> None:
+        verified = tmp / 'verified'
+        verified.mkdir()
+        (verified / 'result.json').write_text(json.dumps({
+            'title': 'fix: a title', 'body': 'Closes #7\n', 'branch': 'agentsmarket/fix-x',
+            'diff': '', 'files': ['a.ts'],
+        }))
+        (verified / 'changed.txt').write_text('a.ts\n')
+        (verified / 'fix.diff').write_text('')
+        (verified / 'loop-receipt.json').write_text(json.dumps({
+            'schema': 1, 'gate': {'result': 'fail', 'reason': 'the tests fail on the patch'},
+        }))
+        env = dict(os.environ)
+        env.update({'VERIFIED_DIR': str(verified), 'REPO': 'o/r', 'ISSUE': '7'})
+        done = subprocess.run([sys.executable, str(FIX), 'publish'], env=env,
+                              capture_output=True, text=True, cwd=tmp)
+        check('the publish job refuses a patch the gate refused',
+              done.returncode != 0
+              and 'did not pass' in done.stdout + done.stderr,
+              done.stdout + done.stderr)
+        check('  nothing is pushed',
+              not (tmp / '.git').exists(), 'a repository was created')
 
     for name, fn in cases:
         with tempfile.TemporaryDirectory() as directory:

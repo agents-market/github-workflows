@@ -16,7 +16,38 @@ smallest patch, applies the snippets, runs your tests, and opens a **draft**
 pull request. It never pushes to a branch a human owns. With `auto_merge` on it
 also marks the draft ready and lets the repository's own protection merge it.
 
-The autonomy ladder — one rung per step, not a pile of booleans:
+### The three jobs, and why there are three
+
+The test that proves the fix is **code the model wrote**. It runs in the same
+repository as the code it checks, with the same network and, before the split,
+with the same environment. So the jobs are three trust levels:
+
+| Job | What it holds | What it runs |
+|---|---|---|
+| `fix` | the provider key, and a token that only reads the issue | the model |
+| `verify` | nothing: no key, no token, no write permission | the gate, and therefore the model's test |
+| `publish` | a token that writes | `git push`, the draft pull request, the merge rung |
+
+The patch travels between the jobs as an **artifact**, not as a job output:
+`loop-patch-<run-id>-<attempt>` from `fix`, `loop-verified-<run-id>-<attempt>`
+from `verify`. The verified artifact carries `result.json`, `changed.txt`,
+`fix.diff` and `loop-receipt.json`.
+
+The gate's own environment is built by name — no `GH_TOKEN`, no `GITHUB_TOKEN`,
+no provider key reaches it — so a test that reads `/proc/$PPID/environ` finds
+nothing. The gate also scrubs a list of names before it runs the test; the
+split does not rely on that list, because a name the list does not know
+(`OPENCODE_API_KEY` was one) would reach the test.
+
+The verification job has no network egress control: a test may still reach
+the internet from the runner. What it does not have is a credential to reach
+the repository with.
+
+The verify job brings its own package manager — `pnpm test` needs one — and
+nothing else: no CLI, no marketplace identity, no key. The setup it needs is
+`corepack enable`, and that is all it gets.
+
+### The autonomy ladder — one rung per step, not a pile of booleans
 
 | Rung | What it means |
 |---|---|
