@@ -414,6 +414,29 @@ jobs:
               if test_rel not in files:
                   files[test_rel] = read(path, 120_000)
 
+          # A finding can point at a test: "this behaviour is not asserted".
+          # Then the file that has to change is the module the test imports,
+          # and a fixer shown only the test cannot see the fault — it answers
+          # "not fixable" and the attempt is spent. Follow the relative
+          # imports one hop. shortcut: ESM `from '...'` only, no `require`;
+          # upgrade when a CommonJS consumer asks for it.
+          for test_rel in list(files):
+              if not re.search(r'\.(test|spec)\.[cm]?[jt]sx?$', test_rel):
+                  continue
+              base = (root / test_rel).parent
+              for spec in re.findall(r"from\s+['\"](\.[^'\"]+)['\"]", files[test_rel]):
+                  target = (base / spec).resolve()
+                  candidates = [target]
+                  if target.suffix == '.js':
+                      candidates = [target.with_suffix(ext) for ext in ('.ts', '.tsx', '.mts', '.cts')] + candidates
+                  for path in candidates:
+                      if root not in path.parents or not path.is_file():
+                          continue
+                      rel = path.relative_to(root).as_posix()
+                      if rel not in files and path.stat().st_size <= 200_000:
+                          files[rel] = read(path, 200_000)
+                      break
+
           # The evidence is sometimes in a file the finding only names. A
           # finding about a default in action.yml cannot be judged from
           # inputs.ts alone, and a fixer that says "not real" because it was
