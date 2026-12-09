@@ -77,6 +77,22 @@ on:
           run that says so.'
         required: false
         type: string
+    outputs:
+      review_status:
+        description: 'passed | failed | missing — whether the review completed, and what its own gate said.'
+        value: ${{ jobs.verdict.outputs.status }}
+      review_finding_counts:
+        description: 'JSON object of severity → count, merged over the pipelines that ran.'
+        value: ${{ jobs.verdict.outputs.finding_counts }}
+      review_max_severity:
+        description: 'The worst severity the review found, or an empty string when it found none.'
+        value: ${{ jobs.verdict.outputs.max_severity }}
+      review_ref:
+        description: 'The commit the review ran against.'
+        value: ${{ jobs.verdict.outputs.ref }}
+      review_pipelines:
+        description: 'JSON list, one entry per pipeline: its slug, its status and its counts.'
+        value: ${{ jobs.verdict.outputs.pipelines }}
     secrets:
       MINIMAX_API_KEY:
         required: true
@@ -114,6 +130,11 @@ jobs:
     name: ${{ matrix.pipeline.label }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      # How many pipelines this run asked for. Every matrix job writes the
+      # same number, so the matrix's outputs collapse to it safely, and the
+      # aggregation can tell a stale list of pipelines from the real one.
+      expected_count: ${{ steps.expected.outputs.count }}
     # Compared against 'true', not 'false'. On pull_request and workflow_dispatch the
     # inputs context is empty, so `inputs.advisory` is '' — and `'' != 'false'` made
     # the dogfood run advisory, i.e. silently green. An unset input must mean strict.
@@ -145,6 +166,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      # How many pipelines this run asked for. The aggregation has a list of
+      # the pipelines it expects, written by hand; this is the number the
+      # matrix actually ran, and the two have to agree.
+      - name: Count the pipelines
+        id: expected
+        run: |
+          echo "count=${{ strategy.job-total }}" >> "$GITHUB_OUTPUT"
 
       # node 22, not 20: openai@7.x declares engines.node >= 22 (EBADENGINE on 20)
       - uses: actions/setup-node@v4
@@ -191,9 +220,9 @@ jobs:
           # for, and pipeline_file needs that concrete name. Read it back from
           # the lockfile rather than guessing.
           RESOLVED=$(python3 -c "
-          import json
+          import json, os
           lock = json.load(open('.agentsmarket/pipelines/pipeline.lock.yaml'))
-          print(next(p['version'] for p in lock['pipelines'] if p['slug'] == '$SLUG'))
+          print(next(p['version'] for p in lock['pipelines'] if p['slug'] == os.environ['SLUG']))
           ")
           echo "installed $SLUG@$RESOLVED"
           # A step output, not $GITHUB_ENV: the `env` context is not available in
@@ -282,6 +311,11 @@ jobs:
           inputs_json: ${{ steps.diff.outputs.inputs_json }}
           context_mode: diff
           pipeline_file: ${{ steps.install.outputs.path }}
+          # The threshold of the action's own verdict, written down so the
+          # verdict means one thing: a critical finding fails it, nothing
+          # else does. The verdict's numbers are recomputed from its counts
+          # against this rule.
+          fail_on: critical
 
       # One retry: the failure is stochastic and not ours to fix. Measured on this
       # pipeline, same diff, 20 runs: 3 failed, all on the model's JSON, never the
@@ -307,6 +341,143 @@ jobs:
           inputs_json: ${{ steps.diff.outputs.inputs_json }}
           context_mode: diff
           pipeline_file: ${{ steps.install.outputs.path }}
+          fail_on: critical
+
+      # The verdict, machine-readable. A caller that gates on this job's exit
+      # code gates on a crash, not on a finding: the job fails when the
+      # pipeline fails, and passes when the pipeline reports a critical
+      # finding. "The review ran" and "the diff is clean" are two different
+      # claims, and only the second one is a gate.
+      #
+      # The counts are counted by code, from the same array that produces the
+      # inline comments — never by the model. A model that counts a list it is
+      # writing gets it wrong, and we measured it: one run in ten said
+      # "8 findings" over ten.
+      #
+      # A verdict that cannot be read is not written. This step fails the job
+      # when the review produced something that is not a verdict, because a
+      # gate that treats an unreadable verdict as a clean review is the bug
+      # the verdict exists to remove.
+      #
+      # The verdict's own numbers are recomputed from the counts. A verdict
+      # that says "passed" and counts a critical finding is not a verdict —
+      # it is a contradiction, and a gate that reads half of it is reading
+      # nothing.
+      - name: Write the verdict
+        if: always()
+        env:
+          SLUG: ${{ matrix.pipeline.slug }}
+          STATUS: ${{ steps.review_retry.outputs.status || steps.review.outputs.status }}
+          MAX_SEVERITY: ${{ steps.review_retry.outputs.max_severity || steps.review.outputs.max_severity }}
+          FAILED_COUNT: ${{ steps.review_retry.outputs.failed_count || steps.review.outputs.failed_count }}
+          COUNTS: ${{ steps.review_retry.outputs.findings_count_json || steps.review.outputs.findings_count_json }}
+          REF: ${{ github.sha }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          # The slug becomes a file name and an artifact name. It has to start
+          # with a letter or a digit, and it carries no dots: `..` and `-x`
+          # are names that mean something else to a shell and to a path.
+          PLAIN_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]*$')
+          SEVERITIES = ('critical', 'high', 'medium', 'low')
+          STATUSES = ('passed', 'failed')
+          RANK = {'critical': 4, 'high': 3, 'medium': 2, 'low': 1}
+          COMMIT = re.compile(r'^[0-9a-f]{40}$')
+
+          slug = os.environ.get('SLUG', '')
+          if not PLAIN_NAME.match(slug):
+              sys.exit(f"::error::the pipeline slug {slug!r} is not a plain name")
+
+          # The commit and the attempt are what bind a verdict to this run.
+          # A verdict that names neither is not a verdict about anything.
+          ref = os.environ.get('REF') or ''
+          if not COMMIT.match(ref):
+              sys.exit(f"::error::the reviewed commit {ref!r} is not a commit SHA")
+          attempt = os.environ.get('ATTEMPT') or ''
+          if not attempt.isdigit() or int(attempt) < 1:
+              sys.exit(f"::error::the run attempt {attempt!r} is not an attempt")
+
+          status = os.environ.get('STATUS') or ''
+          if status not in STATUSES:
+              sys.exit(f"::error::the review reported the status {status!r}, which is not one of {STATUSES}")
+
+          max_severity = os.environ.get('MAX_SEVERITY') or ''
+          if max_severity and max_severity not in SEVERITIES:
+              sys.exit(f"::error::the review reported the severity {max_severity!r}, which is not one of {SEVERITIES}")
+
+          failed_count = os.environ.get('FAILED_COUNT') or '0'
+          try:
+              failed_count = int(failed_count)
+          except ValueError:
+              sys.exit(f"::error::the review reported the count {failed_count!r}, which is not a count")
+
+          counts = {}
+          try:
+              parsed = json.loads(os.environ.get('COUNTS') or '')
+          except ValueError:
+              sys.exit('::error::the review reported finding counts that are not JSON')
+          if not isinstance(parsed, dict):
+              sys.exit('::error::the review reported finding counts that are not an object')
+          for severity, found in parsed.items():
+              # Only the four severities the review reports, and only counts
+              # that are counts. A verdict nobody can read is not a verdict.
+              if str(severity) not in SEVERITIES:
+                  sys.exit(f"::error::the review reported the severity {severity!r}, which is not one of {SEVERITIES}")
+              if isinstance(found, bool) or not isinstance(found, int) or found < 0:
+                  sys.exit(f"::error::the review reported the count {found!r} for {severity!r}, which is not a count")
+              counts[str(severity)] = found
+
+          # The verdict's own numbers, recomputed from the counts. The action
+          # counts the findings once; a verdict that disagrees with itself is
+          # not a verdict, and a caller that reads the status but not the
+          # counts would take it at face value.
+          worst = max((s for s in SEVERITIES if counts.get(s)), key=RANK.get, default='')
+          computed_failed = counts.get('critical', 0)
+          computed_status = 'failed' if computed_failed else 'passed'
+          if status != computed_status:
+              sys.exit(f"::error::the review reported the status {status!r} and {computed_failed} critical finding(s)")
+          if max_severity != worst:
+              sys.exit(f"::error::the review reported the severity {max_severity!r} and counted {json.dumps(counts, sort_keys=True)}")
+          if failed_count != computed_failed:
+              sys.exit(f"::error::the review reported {failed_count} blocking finding(s) and counted {computed_failed} critical one(s)")
+
+          verdict = {
+              'pipeline': slug,
+              'status': status,
+              'max_severity': max_severity or None,
+              'failed_count': failed_count,
+              'finding_counts': counts,
+              'ref': ref,
+              'attempt': int(attempt),
+          }
+          # The runner's own directory, not /tmp: two jobs on one machine must
+          # not write the same name.
+          path = os.path.join(os.environ['RUNNER_TEMP'], f'verdict-{slug}.json')
+          with open(path, 'w') as handle:
+              json.dump(verdict, handle, indent=2)
+          print(f"verdict: {json.dumps(verdict)}")
+          PY
+
+      # One artifact per pipeline. A matrix job's outputs collapse to whichever
+      # matrix job finished last, and the security audit and the style review
+      # do not finish together — so the two pipelines cannot both be read from
+      # the outputs. The artifact is what the verdict job reads.
+      #
+      # The upload is not exempt, and it does not tolerate a missing file: a
+      # verdict that was written and not uploaded is a review that did not
+      # happen, and the caller has to be able to tell that from a review that
+      # found nothing.
+      - name: Upload the verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: review-verdict-${{ matrix.pipeline.slug }}
+          path: ${{ runner.temp }}/verdict-${{ matrix.pipeline.slug }}.json
+          if-no-files-found: error
+          retention-days: 30
 
       # The exemption above is only safe if it is not silent. On a push there is no
       # PR to comment on, so the record goes in the job summary — a run that did not
@@ -669,3 +840,214 @@ jobs:
             } catch (e) {
               core.setFailed(`summary comment: ${e.message}`);
             }
+
+  # The verdict of the whole review: the pipelines merged into one answer.
+  #
+  # It is a job of its own because a matrix job's outputs collapse to
+  # whichever matrix job finished last. The security audit and the style
+  # review do not finish together, and a gate that reads one of them reads a
+  # coin toss.
+  #
+  # `missing` is a first-class answer: a review that did not complete is not
+  # a clean review, and a caller that cannot tell the two apart is exactly
+  # the bug this verdict exists to remove.
+  verdict:
+    name: The verdict of the review
+    needs: review
+    if: always()
+    # The same exemption the review job above has, and for the same reason: a
+    # push to main must not be repainted by a flaky model, and an advisory
+    # run is not a gate. Everywhere else the aggregation failing is the
+    # point — a review that did not complete must not read as a clean one.
+    continue-on-error: ${{ inputs.advisory == 'true' || github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      status: ${{ steps.aggregate.outputs.status }}
+      finding_counts: ${{ steps.aggregate.outputs.finding_counts }}
+      max_severity: ${{ steps.aggregate.outputs.max_severity }}
+      ref: ${{ steps.aggregate.outputs.ref }}
+      pipelines: ${{ steps.aggregate.outputs.pipelines }}
+    steps:
+      - name: Download the verdicts
+        # Not exempt: a download that fails is a review that did not happen,
+        # and the caller has to be able to tell that from a review that found
+        # nothing.
+        uses: actions/download-artifact@v4
+        with:
+          pattern: review-verdict-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/verdicts
+
+      - name: Merge the verdicts
+        id: aggregate
+        env:
+          VERDICT_DIR: ${{ runner.temp }}/verdicts
+          # The pipelines this run asked for. A verdict from a pipeline that
+          # was not asked for is not a verdict about this diff, and a verdict
+          # about another commit is not a verdict about this one. The list is
+          # the matrix above, and `scripts/check-loop-verdict.py` fails when
+          # the two drift apart.
+          EXPECTED_PIPELINES: '["code-review-security-audit","style-review"]'
+          EXPECTED_REF: ${{ github.sha }}
+          # How many pipelines the matrix actually ran. The list above is
+          # written by hand, and a stale list would reject a review that did
+          # run — or accept a set nobody asked for.
+          EXPECTED_COUNT: ${{ needs.review.outputs.expected_count }}
+          # A re-run writes its own artifacts into the same run, so the
+          # artifacts of the previous attempt are still there. A verdict from
+          # another attempt is not this attempt's answer.
+          EXPECTED_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, os, sys
+
+          RANK = {'critical': 4, 'high': 3, 'medium': 2, 'low': 1}
+          SEVERITIES = tuple(RANK)
+          STATUSES = ('passed', 'failed')
+          # The whole shape of a verdict. A file with a field nobody knows
+          # about is a file somebody can hide something in.
+          FIELDS = {'pipeline', 'status', 'max_severity', 'failed_count',
+                    'finding_counts', 'ref', 'attempt'}
+
+          expected = json.loads(os.environ['EXPECTED_PIPELINES'])
+          expected_ref = os.environ['EXPECTED_REF']
+          expected_attempt = os.environ['EXPECTED_ATTEMPT']
+          expected_count = os.environ.get('EXPECTED_COUNT') or ''
+          problems = []
+          verdicts = {}
+
+          if not expected_count.isdigit() or int(expected_count) != len(expected):
+              problems.append(
+                  f'this run asked for {expected_count or "an unknown number of"} pipelines '
+                  f'and the list of expected pipelines names {len(expected)}')
+
+          # The complete set of files this run expects. A file that is not in
+          # it is not part of this review, and a file that is missing from it
+          # is a review that did not complete.
+          wanted = {f'verdict-{slug}.json' for slug in expected}
+          for name in sorted(os.listdir(os.environ['VERDICT_DIR'])):
+              if name not in wanted:
+                  problems.append(f'{name}: this run did not ask for this file')
+
+          for path in sorted(glob.glob(os.path.join(os.environ['VERDICT_DIR'], '*.json'))):
+              name = os.path.basename(path)
+              try:
+                  with open(path) as handle:
+                      verdict = json.load(handle)
+              except (OSError, ValueError) as error:
+                  problems.append(f'{name}: cannot be read ({error})')
+                  continue
+              if not isinstance(verdict, dict):
+                  problems.append(f'{name}: not an object')
+                  continue
+              if set(verdict) != FIELDS:
+                  problems.append(f'{name}: the fields are {sorted(verdict)}, not {sorted(FIELDS)}')
+                  continue
+              slug = verdict.get('pipeline')
+              if slug not in expected:
+                  problems.append(f'{name}: the pipeline {slug!r} is not one this run asked for')
+                  continue
+              if name != f'verdict-{slug}.json':
+                  # The file name says which pipeline wrote it. A verdict that
+                  # says one thing and is named another is a substituted
+                  # artifact.
+                  problems.append(f'{name}: the file is named for another pipeline')
+                  continue
+              if str(verdict.get('attempt')) != expected_attempt:
+                  # Another attempt of this run wrote it. It is not this
+                  # attempt's answer, and the pipeline it belongs to is
+                  # missing from this attempt.
+                  continue
+              if slug in verdicts:
+                  problems.append(f'{name}: the pipeline {slug!r} was reported twice')
+                  continue
+              if verdict.get('status') not in STATUSES:
+                  problems.append(f'{name}: the status {verdict.get("status")!r} is not one of {STATUSES}')
+                  continue
+              if verdict.get('ref') != expected_ref:
+                  problems.append(f'{name}: it reviewed {verdict.get("ref")!r}, not {expected_ref}')
+                  continue
+              counts = verdict.get('finding_counts')
+              if not isinstance(counts, dict):
+                  problems.append(f'{name}: the finding counts are not an object')
+                  continue
+              bad = next(
+                  (severity for severity, found in counts.items()
+                   if severity not in SEVERITIES
+                   or isinstance(found, bool) or not isinstance(found, int) or found < 0),
+                  None,
+              )
+              if bad is not None:
+                  problems.append(f'{name}: {bad!r} is not a severity with a count')
+                  continue
+              # The verdict's own numbers have to agree with its counts: a
+              # verdict that says "passed" and counts a critical finding is a
+              # contradiction, and a caller that reads the status would take
+              # it at face value.
+              critical = counts.get('critical', 0)
+              computed = 'failed' if critical else 'passed'
+              if verdict['status'] != computed:
+                  problems.append(f'{name}: the status is {verdict["status"]!r} and it counted {critical} critical finding(s)')
+                  continue
+              if verdict.get('failed_count') != critical:
+                  problems.append(f'{name}: it counted {verdict.get("failed_count")!r} blocking finding(s) and {critical} critical one(s)')
+                  continue
+              worst = max((s for s in SEVERITIES if counts.get(s)), key=RANK.get, default='')
+              if (verdict.get('max_severity') or '') != worst:
+                  problems.append(f'{name}: it says the severity is {verdict.get("max_severity")!r} and counted {json.dumps(counts, sort_keys=True)}')
+                  continue
+              verdicts[slug] = verdict
+
+          # A verdict that cannot be read is not a clean review, and a run that
+          # says it reviewed something else is not a review of this diff. Both
+          # end the aggregation: the job fails, and the caller reads a failed
+          # job as "no verdict", not as "nothing found".
+          if problems:
+              for problem in problems:
+                  print(f'::error::{problem}')
+              sys.exit(1)
+
+          missing = [slug for slug in expected if slug not in verdicts]
+          counts = {}
+          for verdict in verdicts.values():
+              for severity, found in verdict['finding_counts'].items():
+                  counts[severity] = counts.get(severity, 0) + found
+
+          worst = max((RANK[s] for s, n in counts.items() if n), default=0)
+          max_severity = next((s for s in sorted(RANK, key=RANK.get, reverse=True) if counts.get(s)), '')
+          if missing:
+              # A pipeline that did not report is a review that did not
+              # complete. The job fails: a caller that reads the exit code
+              # must not read "missing" as "nothing found".
+              status = 'missing'
+          elif any(v['status'] == 'failed' for v in verdicts.values()):
+              status = 'failed'
+          else:
+              status = 'passed'
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as handle:
+              if status == 'missing':
+                  # The one answer that is published even when the run fails:
+                  # a caller that reads the outputs must not read a review
+                  # that did not happen as a review that found nothing.
+                  handle.write('status=missing\n')
+              else:
+                  handle.write(f'status={status}\n')
+                  handle.write(f'finding_counts={json.dumps(counts, sort_keys=True)}\n')
+                  handle.write(f'max_severity={max_severity}\n')
+                  handle.write(f'ref={expected_ref}\n')
+                  handle.write('pipelines=' + json.dumps([
+                      {
+                          'pipeline': v.get('pipeline'),
+                          'status': v.get('status'),
+                          'max_severity': v.get('max_severity'),
+                          'finding_counts': v.get('finding_counts') or {},
+                      }
+                      for v in verdicts.values()
+                  ]) + '\n')
+          print(f"verdict: {status} — {json.dumps(counts, sort_keys=True)} — worst rank {worst}")
+          if missing:
+              sys.exit(f"::error::the pipeline(s) {', '.join(missing)} did not report a verdict")
+          PY
