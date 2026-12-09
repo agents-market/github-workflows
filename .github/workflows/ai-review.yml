@@ -89,6 +89,16 @@ on:
           run that says so.'
         required: false
         type: string
+      diff_artifact:
+        description: >-
+          'The name of an artifact in this run that carries fix.diff. Used by
+          the fix loop, whose gate writes the diff after the fix, so the diff
+          never rides a job output — GitHub caps one at 1 MB. Unset: the diff
+          comes from code_diff, or from git on a pull request, as before. The
+          size limit here is the artifact limit; the review still truncates at
+          48 KB and reports truncated=true.'
+        required: false
+        type: string
     outputs:
       review_status:
         description: 'passed | failed | missing — whether the review completed, and what its own gate said.'
@@ -143,6 +153,9 @@ concurrency:
 
 permissions:
   contents: read
+  # Reading the artifact a caller hands over as diff_artifact. A caller grants
+  # it too — the block here is the upper bound, not the grant.
+  actions: read
   pull-requests: write
   issues: write
 
@@ -252,6 +265,17 @@ jobs:
           # down and the one I walked into doing it.
           echo "path=.agentsmarket/pipelines/$SLUG@$RESOLVED/pipeline.yaml" >> "$GITHUB_OUTPUT"
 
+      # The gate wrote the diff after the fix, so it arrives as an artifact and
+      # not as a job output — GitHub caps one at 1 MB and a real diff overflows
+      # it. Both matrix jobs download the same artifact; that is one read each,
+      # not a collision.
+      - name: Take the diff artifact
+        if: inputs.diff_artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.diff_artifact }}
+          path: ${{ runner.temp }}/loop-verified
+
       - name: Collect diff
         id: diff
         env:
@@ -263,6 +287,11 @@ jobs:
           # no pull request — the error-autofix workflow — has nothing to
           # collect from git, so it passes the diff it already has.
           PROVIDED: ${{ inputs.code_diff }}
+          # Where the step above put the artifact's fix.diff. The name is kept
+          # apart: a diff_artifact that was asked for and did not arrive is a
+          # review of nothing, and the step has to fail on it by name.
+          ARTIFACT_DIFF: ${{ runner.temp }}/loop-verified/fix.diff
+          ARTIFACT_NAME: ${{ inputs.diff_artifact }}
           # The provider and the model are inputs of the pipeline, and the
           # action runs what the caller passes — it does not read a spec's
           # declared defaults. They go into the pipeline inputs, and the
@@ -308,6 +337,13 @@ jobs:
           fi
           if [ -n "$PROVIDED" ]; then
             FULL="$PROVIDED"
+          elif [ -n "$ARTIFACT_DIFF" ] && [ -f "$ARTIFACT_DIFF" ]; then
+            FULL=$(cat "$ARTIFACT_DIFF")
+          elif [ -n "$ARTIFACT_NAME" ]; then
+            # Asked for and not delivered: an empty diff would review clean and
+            # say nothing about the fix.
+            echo "::error::the diff artifact $ARTIFACT_NAME carries no fix.diff"
+            exit 1
           else
             git fetch --no-tags origin "$BASE" "$HEAD" 2>/dev/null || true
             D=$(git diff --no-color "$BASE...$HEAD" 2>/dev/null || true)
