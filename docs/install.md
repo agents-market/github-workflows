@@ -109,9 +109,13 @@ human can read it.
 - **Merge without being asked.** `autonomy: patch` is the default; `merge`
   needs the repository to allow auto-merge, and branch protection still decides.
 - **Push to a branch a human owns.** The branch is `agentsmarket/fix-<finding>`.
-- **Open a pull request when its own review fails to run.** A crashed review is
-  treated as no review. The review's findings are written to the run summary;
-  they do not veto the patch yet — the **test gate** is what proves it.
+- **Open a pull request when its own review fails to run, or finds what the
+  policy blocks.** A crashed review is treated as no review. The review's
+  findings are written to the run summary, and by default they do not veto the
+  patch — the **test gate** is what proves it. They veto it when
+  `review.block_on` in `.agentsmarket/loop.yaml` names a severity, for example
+  `block_on: [must_fix]`; the block, the defaults and the receipt fields are in
+  `docs/loop-policy.md`.
 - **Fix a finding with no test**, unless `tests.require_test: false`.
 - **Know why the test passes.** If the new test is green on the old code too,
   the gate refuses with `the test passes on the old code too — it guards

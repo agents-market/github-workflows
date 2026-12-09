@@ -34,6 +34,7 @@ from pathlib import Path
 
 FIX = Path(__file__).with_name('loop-fix.py')
 GATE = Path(__file__).with_name('loop-gate.py')
+VERDICT = Path(__file__).with_name('loop-verdict.py')
 _spec = importlib.util.spec_from_file_location('loop_fix', FIX)
 loop_fix = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(loop_fix)
@@ -55,6 +56,64 @@ def policy_file(root: Path, body: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(body)
     return path
+
+
+def publish_fixture(tmp: Path, policy_doc: str, review: dict,
+                    diff: str = '') -> tuple[dict, Path, Path]:
+    """A verified artifact, a policy, a review answer, and a stub `gh`.
+
+    The gate passed and the diff was verified: what is decided here is the
+    review. The environment is what the publish step gets, minus the token,
+    and `gh` is a shell script that writes its argv where the case can read it.
+    """
+    repo = tmp / 'repo'
+    (repo / '.agentsmarket').mkdir(parents=True)
+    (repo / '.agentsmarket' / 'loop.yaml').write_text(policy_doc)
+    (repo / 'a.ts').write_text('const a = 1;\n')
+    verified = tmp / 'verified'
+    verified.mkdir()
+    (verified / 'loop-receipt.json').write_text(json.dumps(
+        {'schema': 1, 'gate': {'result': 'pass'}}))
+    (verified / 'gate.json').write_text(json.dumps({'ref': 'latest', 'sha': 'e' * 40}))
+    (verified / 'result.json').write_text(json.dumps({
+        'title': 'fix: a title', 'body': 'Closes #7\n',
+        'branch': 'agentsmarket/fix-abc', 'diff': diff, 'files': ['a.ts'],
+    }))
+    (verified / 'changed.txt').write_text('a.ts\n')
+    (verified / 'fix.diff').write_text(diff)
+    bin_dir = tmp / 'bin'
+    bin_dir.mkdir()
+    log = tmp / 'gh.log'
+    (bin_dir / 'gh').write_text(
+        '#!/usr/bin/env python3\n'
+        'import os, sys\n'
+        'with open(os.environ["GH_LOG"], "a") as f:\n'
+        '    f.write(" ".join(sys.argv[1:]) + "\\n")\n')
+    (bin_dir / 'gh').chmod(0o755)
+    env = {name: value for name, value in os.environ.items() if name != 'GITHUB_OUTPUT'}
+    env.update({
+        'PATH': f'{bin_dir}:{os.environ["PATH"]}',
+        'GH_LOG': str(log),
+        'VERIFIED_DIR': str(verified),
+        'GITHUB_WORKSPACE': str(repo),
+        'REPO': 'o/r',
+        'ISSUE': '7',
+        'REVIEW': json.dumps(review),
+        'VERDICT_FILE': str(VERDICT),
+        'RUNNER_TEMP': str(tmp),
+        'RESULT_FILE': str(tmp / 'result.json'),
+        'CHANGED_FILE': str(tmp / 'changed.txt'),
+    })
+    return env, repo, log
+
+
+REVIEW_PASSED = {
+    'review_status': 'passed',
+    'review_finding_counts': '{"must_fix": 1}',
+    'review_max_severity': 'must_fix',
+    'review_ref': 'c' * 40,
+    'review_pipelines': '[]',
+}
 
 
 def main() -> int:
@@ -79,6 +138,30 @@ def main() -> int:
               all(out.get(key, '') == '' for key in
                   ('test_command', 'setup_command', 'working_directory',
                    'test_glob', 'max_open_prs', 'repo_context', 'autonomy')))
+
+    @case('the review policy is read, and advisory when the file says nothing')
+    def _(tmp: Path) -> None:
+        bare = tmp / 'bare'
+        bare.mkdir()
+        values = loop_fix.resolved_policy(root=bare)
+        check('the review policy is read, and advisory when the file says nothing',
+              values['review_on_diff'] == 'true'
+              and values['review_block_on'] == '[]'
+              and values['review_advisory_on'] == '["low"]', json.dumps(values))
+
+        root = tmp / 'repo'
+        root.mkdir()
+        policy_file(root, """
+review:
+  on_diff: false
+  block_on: [must_fix, critical]
+  advisory_on: should_fix
+""")
+        values = loop_fix.resolved_policy(root=root)
+        check('  the file replaces the defaults, as JSON strings',
+              values['review_on_diff'] == 'false'
+              and values['review_block_on'] == '["must_fix", "critical"]'
+              and values['review_advisory_on'] == '["should_fix"]', json.dumps(values))
 
     @case('the policy file is read')
     def _(tmp: Path) -> None:
@@ -681,6 +764,89 @@ conventions: |
               done.stdout + done.stderr)
         check('  nothing is pushed',
               not (tmp / '.git').exists(), 'a repository was created')
+
+    # ------------------------------------------------------------ review
+    #
+    # The second gate: the review ran, and what it found is put against the
+    # repository's policy before anything is applied or pushed.
+
+    @case('the gate commit is resolved, and an offline runner is not a refusal')
+    def _(tmp: Path) -> None:
+        check('the gate commit is resolved, and an offline runner is not a refusal',
+              loop_fix.gate_sha('d' * 40) == 'd' * 40)
+        verified = tmp / 'verified'
+        verified.mkdir()
+        saved = os.environ.get('LOOP_GATE_REF')
+        os.environ['LOOP_GATE_REF'] = 'latest'
+        try:
+            unrecorded = loop_fix.gate_identity(verified)
+            (verified / 'gate.json').write_text(
+                json.dumps({'ref': 'latest', 'sha': None}))
+            unresolved = loop_fix.gate_identity(verified)
+        finally:
+            if saved is None:
+                os.environ.pop('LOOP_GATE_REF', None)
+            else:
+                os.environ['LOOP_GATE_REF'] = saved
+        check('  a commit that was not resolved is recorded as null',
+              unrecorded == {'ref': 'latest', 'sha': ''}
+              and unresolved == {'ref': 'latest', 'sha': ''},
+              f'{unrecorded} {unresolved}')
+
+    @case('the publish job refuses a patch the review blocks')
+    def _(tmp: Path) -> None:
+        env, repo, log = publish_fixture(tmp, 'review:\n  block_on: [must_fix]\n',
+                                         REVIEW_PASSED)
+        done = subprocess.run([sys.executable, str(FIX), 'publish'], env=env,
+                              capture_output=True, text=True, cwd=repo)
+        out = done.stdout + done.stderr
+        check('the publish job refuses a patch the review blocks',
+              done.returncode != 0 and 'the review blocked' in out, out)
+        check('  nothing is applied or pushed',
+              not (repo / '.git').exists(), 'a repository was created')
+        check('  the issue is told, with the counts and no pull request',
+              log.is_file() and 'issue comment 7' in log.read_text()
+              and 'must_fix ×1' in log.read_text()
+              and 'No pull request was opened' in log.read_text(),
+              log.read_text() if log.is_file() else 'no gh call')
+        receipt = json.loads((tmp / 'verified' / 'loop-receipt.json').read_text())
+        check('  the receipt keeps the verdict and the gate commit',
+              receipt.get('review', {}).get('status') == 'blocked'
+              and receipt.get('review', {}).get('finding_counts') == {'must_fix': 1}
+              and receipt.get('gate', {}).get('ref_sha') == 'e' * 40,
+              json.dumps(receipt)[:400])
+
+    @case('the publish job refuses a review that produced no verdict')
+    def _(tmp: Path) -> None:
+        env, repo, log = publish_fixture(tmp, 'review:\n  block_on: [must_fix]\n', {})
+        done = subprocess.run([sys.executable, str(FIX), 'publish'], env=env,
+                              capture_output=True, text=True, cwd=repo)
+        out = done.stdout + done.stderr
+        check('the publish job refuses a review that produced no verdict',
+              done.returncode != 0 and 'the review missing' in out, out)
+        check('  nothing is applied or pushed',
+              not (repo / '.git').exists(), 'a repository was created')
+        check('  the issue is told that no review ran',
+              log.is_file() and 'no verdict' in log.read_text(),
+              log.read_text() if log.is_file() else 'no gh call')
+
+    @case('a finding below the blocking floor is advisory, not a refusal')
+    def _(tmp: Path) -> None:
+        # A patch that does not apply to this checkout: the point is that the
+        # advisory verdict let the run reach `git apply` at all.
+        env, repo, log = publish_fixture(
+            tmp, 'review:\n  block_on: [must_fix]\n',
+            dict(REVIEW_PASSED, review_finding_counts='{"should_fix": 2}',
+                 review_max_severity='should_fix'),
+            diff='--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-nothing here\n+nothing at all\n')
+        done = subprocess.run([sys.executable, str(FIX), 'publish'], env=env,
+                              capture_output=True, text=True, cwd=repo)
+        out = done.stdout + done.stderr
+        check('a finding below the blocking floor is advisory, not a refusal',
+              'the review is advisory' in out and 'should_fix ×2' in out, out)
+        check('  the issue is told, and the patch goes on to be applied',
+              log.is_file() and 'should_fix ×2' in log.read_text()
+              and 'does not apply' in out, out)
 
     for name, fn in cases:
         with tempfile.TemporaryDirectory() as directory:
