@@ -349,7 +349,7 @@ jobs:
               'source_files': files,
               'repo_context': context[:4000],
               'require_test': (os.environ.get('REQUIRE_TEST') or 'true') == 'true',
-              'max_files': 2,
+              'max_files': 3,
           }
           Path('/tmp/lazy-fix-inputs.json').write_text(json.dumps(inputs))
           print('source files sent:', ', '.join(files))
@@ -525,7 +525,15 @@ jobs:
               created.append(test_rel)
               test_edited = True
           if require_test and not test_edited:
-              fail('the fix has no test')
+              fail(
+                  'the fix has no test',
+                  json.dumps({
+                      'files': sorted(by_file),
+                      'test_path': test_rel,
+                      'test_content_chars': len(test_body),
+                      'require_test': require_test,
+                  }),
+              )
 
           run_env = dict(os.environ)
           # A self-hosted /tmp is often a small tmpfs: a pnpm install fills
