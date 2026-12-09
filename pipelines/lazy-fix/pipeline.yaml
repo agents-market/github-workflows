@@ -191,6 +191,14 @@ stages:
 
       When it says the finding is real and fixable, write the fix for it.
 
+      The finding's `fix` field is the reviewer's suggestion, not a contract.
+      The test you write still has to fail on the code as it is now: a test
+      that sets environment variables the old code already reads, or asserts a
+      fallback the old code already performs, is green before the fix and the
+      caller refuses it. When the fault is a default in a manifest
+      (action.yml, package.json), assert on the manifest itself — a unit test
+      does not see the runner's defaults.
+
       The source files are a JSON object: path → file contents, JSON-escaped.
       Read the file you are fixing from that object.
 
