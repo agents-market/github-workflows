@@ -103,22 +103,26 @@ stages:
       optional and may be empty.
 
       Decide whether the finding is real, and emit a JSON object `analysis`:
-        - `is_real` (boolean — true only when the quoted code in the file
-          actually has the problem the finding describes)
+        - `is_real` (boolean — true when the problem the finding describes is
+          real in the code you were given; the quoted lines and the code that
+          causes the problem may be in different files)
         - `root_cause` (string ≤300 chars — the fault in one sentence, in
           terms of the code, not a paraphrase of the finding)
         - `file` (string — path of the file where the fault is, exactly as it
           appears in the source files)
         - `line` (integer — line number of the fault, NOT a range)
         - `explanation` (string ≤600 chars — why this code is a problem)
-        - `fixable` (boolean — true only if a change to one file can answer it)
+        - `fixable` (boolean — true when the behaviour change is a small edit
+          in the files you were given. The test the caller asks for is a
+          separate file and does not make a finding unfixable.)
         - `confidence` (float 0.0-1.0)
 
-      Set `is_real` to false when the quote is not in the file, or when it does
-      not show the problem. Set `fixable` to false when the change needs more
-      than one file, or when the finding asks for a decision a model cannot
-      make. Do not name a file that was not given to you, and do not invent a
-      line number you cannot see.
+      Set `is_real` to false when the code you were given does not show the
+      problem. Set `fixable` to false when answering the finding needs a file
+      you were not given, or when it asks for a decision a model cannot make.
+      A test is not a second change: the caller asks for it separately and its
+      file does not count here. Do not name a file that was not given to you,
+      and do not invent a line number you cannot see.
 
       Return JSON:
       {
