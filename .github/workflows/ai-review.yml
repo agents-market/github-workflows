@@ -289,6 +289,9 @@ jobs:
               openrouter) MODEL=minimax/minimax-m3 ;;
             esac
           fi
+          # The python below reads the model from the environment; a plain
+          # shell assignment is not exported to a child process.
+          export MODEL
           # `_API_KEY` is derived from the provider name, which is the point:
           # the message names the secret the caller has to add, not a hint.
           case "$PROVIDER" in
