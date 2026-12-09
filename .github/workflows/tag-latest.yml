@@ -22,6 +22,12 @@ on:
 permissions:
   contents: write
 
+# Two smoke runs finish close together and queue two tag runs: without this,
+# the older run can finish last and move the tag backwards.
+concurrency:
+  group: latest-tag
+  cancel-in-progress: false
+
 jobs:
   tag:
     if: github.event.workflow_run.conclusion == 'success'
@@ -39,9 +45,19 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch -q --tags origin
+          git fetch -q --tags --force origin
           # A tag, not a branch: moving it is the whole point of the tag, and
           # nothing depends on the old revision through it.
+          #
+          # Only forward. Two smoke runs can queue two tag runs, and the one
+          # for the older commit may finish last — `tag -f` would then hand
+          # every adopter the revision the newer run replaced.
+          if git rev-parse -q --verify refs/tags/latest >/dev/null; then
+            if ! git merge-base --is-ancestor latest "$SHA"; then
+              echo "::notice::latest is already at or ahead of $SHA; not moving it backwards"
+              exit 0
+            fi
+          fi
           git tag -f latest "$SHA"
           git push -q --force origin latest
           echo "latest -> $SHA"
