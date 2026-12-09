@@ -19,6 +19,14 @@
 #            leaves the pull request for a human; it does not fail.
 #   release  a separate workflow; this one never tags or publishes.
 #
+# Two gates, not one. The test gate above proves that the patch changes
+# behaviour: red on the old code, green on the patch. The review gate reads
+# what the AI review found in the diff — data loss, an auth mistake, an SSRF,
+# a secret in a log — and the repository's policy says which of those stop
+# the patch and which are only reported. The review is the second gate, not
+# the first: the test gate is still mandatory, and a patch that passes it
+# and is blocked by the review opens no pull request at all.
+#
 # Copy this file to `.github/workflows/ai-issue-fix.yml` in your repository
 # and set, in Settings → Secrets and variables → Actions:
 #
@@ -30,8 +38,9 @@
 # Or write `.agentsmarket/loop.yaml` — `lazy-init` produces one — and let the
 # repository carry its own policy: tests.command, tests.setup,
 # tests.working_directory, tests.glob, tests.require_test,
-# limits.max_open_prs, conventions, autonomy. A value in the file wins over
-# the same setting in a repository variable; a missing file changes nothing.
+# limits.max_open_prs, conventions, autonomy, review.block_on,
+# review.advisory_on. A value in the file wins over the same setting in a
+# repository variable; a missing file changes nothing.
 #
 # Optional variables:
 #
@@ -97,10 +106,12 @@ concurrency:
 env:
   AGENTSMARKET_CLI_VERSION: ${{ vars.AGENTSMARKET_CLI_VERSION || '0.34.0' }}
   LAZY_FIX_VERSION: '0.1.4'
-  # The gate is fetched from the repository that owns it, at the ref that
-  # passed the consumer smoke test. Pin a SHA in a fork that cannot take a
-  # moving ref.
-  LOOP_GATE_REF: latest
+  # The gate is fetched from the repository that owns it, at a commit and not
+  # at a name. A tag that moves is not a version: a receipt that names a tag
+  # says which name the gate had, not which gate ran. This is the revision
+  # that passed the consumer smoke test — bump the SHA when the gate changes,
+  # and set LAZY_GATE_REF to run a gate of your own.
+  LOOP_GATE_REF: ${{ vars.LAZY_GATE_REF || '87014f524cf241a46990f14a2a9e0ac8e6016df7' }}
   PROVIDER: ${{ vars.LAZY_FIX_PROVIDER || 'minimax' }}
   MODEL: ${{ vars.LAZY_FIX_MODEL || 'MiniMax-M3' }}
   TEST_COMMAND: ${{ vars.LAZY_FIX_TEST_COMMAND }}
@@ -128,6 +139,11 @@ jobs:
       diff: ${{ steps.apply.outputs.diff }}
       reason: ${{ steps.apply.outputs.reason }}
       auto_merge: ${{ steps.policy.outputs.auto_merge }}
+      review_block_on: ${{ steps.policy.outputs.review_block_on }}
+      review_advisory_on: ${{ steps.policy.outputs.review_advisory_on }}
+      review_on_diff: ${{ steps.policy.outputs.review_on_diff }}
+      gate_ref: ${{ steps.gate.outputs.ref }}
+      gate_sha: ${{ steps.gate.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -148,7 +164,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - "$GITHUB_OUTPUT" <<'PY'
-          import os, sys
+          import json, os, sys
           from pathlib import Path
 
           path = Path('.agentsmarket/loop.yaml')
@@ -177,6 +193,25 @@ jobs:
               tests = doc.get('tests') or {}
               limits = doc.get('limits') or {}
               autonomy = text(doc.get('autonomy'))
+
+              # The review gate: which severities stop the patch and which are
+              # only reported. Nothing blocks by default — the first version
+              # of this gate is advisory, so a repository that has not said
+              # what should block keeps the behaviour it had. `advisory_on`
+              # defaults to the lowest severity, because a review whose
+              # result nobody reads is a review that did not happen.
+              review = doc.get('review') or {}
+
+              def names(value):
+                  if isinstance(value, str):
+                      value = [value]
+                  if not isinstance(value, (list, tuple)):
+                      return []
+                  return [text(item).lower() for item in value if text(item)]
+
+              block_on = names(review.get('block_on'))
+              advisory_on = names(review.get('advisory_on')) if 'advisory_on' in review else ['low']
+
               out = {
                   'test_command': text(tests.get('command')),
                   'setup_command': text(tests.get('setup')),
@@ -187,8 +222,12 @@ jobs:
                   'max_open_prs': text(limits.get('max_open_prs')),
                   'repo_context': text(doc.get('conventions')),
                   'autonomy': autonomy,
+                  'review_block_on': json.dumps(block_on),
+                  'review_advisory_on': json.dumps(advisory_on),
+                  'review_on_diff': text(review.get('on_diff', True)).lower() or 'true',
               }
-              print(f"policy: {path} — autonomy {autonomy or 'unset'}; gate from "
+              print(f"policy: {path} — autonomy {autonomy or 'unset'}; the review blocks on "
+                    f"{', '.join(block_on) or 'nothing'}; gate from "
                     f"{'loop.yaml' if out['test_command'] else 'repository variables'}")
 
           # The merge rung: a dispatch input wins, then the policy, then the
@@ -479,12 +518,23 @@ jobs:
       # consumer smoke test. The model writes snippets, never a diff; every
       # rule the patch has to obey is checked before a branch exists.
       - name: Fetch the gate
+        id: gate
         if: steps.finding.outputs.skip != 'true' && steps.ceiling.outputs.skip != 'true'
         run: |
           set -euo pipefail
           curl -fsSL "https://raw.githubusercontent.com/agents-market/github-workflows/${LOOP_GATE_REF}/scripts/loop-gate.py" \
             -o "$RUNNER_TEMP/loop-gate.py"
           python3 -m py_compile "$RUNNER_TEMP/loop-gate.py"
+          # The receipt names the gate that ran. A commit SHA names it
+          # exactly; a name does not, and the receipt says so rather than
+          # pretending a moving ref is a version.
+          echo "ref=$LOOP_GATE_REF" >> "$GITHUB_OUTPUT"
+          if [[ "$LOOP_GATE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "sha=$LOOP_GATE_REF" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            echo "::warning::the gate ref $LOOP_GATE_REF is not a commit SHA; the receipt cannot name the gate that ran."
+          fi
 
 
       - name: Try the fix
@@ -620,10 +670,86 @@ jobs:
     secrets:
       MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
 
+  # What the review found, and what the repository's policy says about it.
+  #
+  # The review job's exit code is not this: it says the review did not
+  # crash, not that the diff is clean. The verdict the review publishes is
+  # the machine-readable answer, and the policy in `.agentsmarket/loop.yaml`
+  # says which findings stop the patch.
+  #
+  # The receipt is patched here rather than in the gate, because the gate
+  # runs before the review: the gate writes what it judged, and this writes
+  # what the review said about the same patch. Both go into one file, and
+  # the file names the gate commit that ran.
+  verdict:
+    name: Read the review verdict
+    needs: [fix, review]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      blocked: ${{ steps.decide.outputs.blocked }}
+      advisory: ${{ steps.decide.outputs.advisory }}
+      status: ${{ steps.decide.outputs.status }}
+      finding_counts: ${{ steps.decide.outputs.finding_counts }}
+    steps:
+      - name: Download the receipt
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: loop-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipt
+
+      # The verdict reader is code and it lives in one place:
+      # `scripts/loop-verdict.py` in agents-market/github-workflows, at the
+      # same commit as the gate. It is the half of the loop that decides
+      # whether the review found something the repository says must not
+      # ship, and it is the only part of that decision a model cannot talk
+      # its way past.
+      - name: Fetch the verdict reader
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://raw.githubusercontent.com/agents-market/github-workflows/${LOOP_GATE_REF}/scripts/loop-verdict.py" \
+            -o "$RUNNER_TEMP/loop-verdict.py"
+          python3 -m py_compile "$RUNNER_TEMP/loop-verdict.py"
+
+      - name: Decide what the review says
+        id: decide
+        env:
+          REVIEW_COUNTS: ${{ needs.review.outputs.review_finding_counts }}
+          REVIEW_MAX_SEVERITY: ${{ needs.review.outputs.review_max_severity }}
+          REVIEW_STATUS: ${{ needs.review.outputs.review_status }}
+          REVIEW_REF: ${{ needs.review.outputs.review_ref }}
+          REVIEW_PIPELINES: ${{ needs.review.outputs.review_pipelines }}
+          REVIEW_BLOCK_ON: ${{ needs.fix.outputs.review_block_on }}
+          REVIEW_ADVISORY_ON: ${{ needs.fix.outputs.review_advisory_on }}
+          REVIEW_ON_DIFF: ${{ needs.fix.outputs.review_on_diff }}
+          GATE_REF: ${{ needs.fix.outputs.gate_ref }}
+          GATE_SHA: ${{ needs.fix.outputs.gate_sha }}
+          RECEIPT_FILE: ${{ runner.temp }}/receipt/loop-receipt.json
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/loop-verdict.py"
+
+      - name: Keep the receipt
+        if: steps.decide.outputs.patched == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: loop-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipt/loop-receipt.json
+          overwrite: true
+          retention-days: 90
+
   publish:
     name: Open the draft pull request
-    needs: [fix, review]
-    if: needs.fix.outputs.pr_ready == 'true' && needs.review.result == 'success'
+    needs: [fix, review, verdict]
+    # The review gate. The review job must have succeeded, its verdict must
+    # have been read, and the verdict must be one of the two that let a
+    # patch through: `clean` and `advisory`. Anything else — `blocked`, a
+    # review that did not complete, a status nobody can read — opens no pull
+    # request. A verdict that cannot be read is not a clean review, and
+    # treating it as one is the bug this gate exists to remove.
+    if: needs.fix.outputs.pr_ready == 'true' && needs.review.result == 'success' && needs.verdict.result == 'success' && (needs.verdict.outputs.status == 'clean' || needs.verdict.outputs.status == 'advisory') && needs.verdict.outputs.blocked != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Open it
@@ -655,6 +781,39 @@ jobs:
             gh issue comment "$ISSUE" --repo "$REPO" --body "A draft fix is open for review: $URL"
           fi
 
+      # The advisory half of the review gate: the findings that do not stop
+      # the patch, written where the person who reads the issue will see
+      # them. A draft pull request has no reviewer, so a finding that is not
+      # in the pull request is a finding that is not read.
+      - name: Say what the review found
+        if: needs.verdict.outputs.status != 'clean'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
+          COUNTS: ${{ needs.verdict.outputs.finding_counts }}
+          STATUS: ${{ needs.verdict.outputs.status }}
+        run: |
+          set -euo pipefail
+          FOUND=$(python3 -c "
+          import json, sys
+          try:
+              counts = json.loads(sys.argv[1] or '{}')
+          except ValueError:
+              counts = {}
+          print(', '.join(f'{name} ×{number}' for name, number in sorted(counts.items()) if number) or 'nothing')
+          " "$COUNTS")
+          if [ "$STATUS" = "missing" ]; then
+            WHY="the AI review did not produce a verdict, so the patch was not reviewed"
+          else
+            WHY="the AI review found things that do not block it: $FOUND"
+          fi
+          gh issue comment "$ISSUE" --repo "$REPO" --body "The patch passed the test gate and the AI review did not stop it, but the review did find something:
+
+          > $WHY
+
+          The findings are not in the pull request: a draft has no reviewer yet, and the review runs on the diff, not on the pull request. What blocks a patch is in \`.agentsmarket/loop.yaml\` (\`review.block_on\`)."
+
       # The `merge` rung of the ladder. A repository that does not allow
       # auto-merge is a configuration, not a failure: say so and leave the
       # pull request a human can merge.
@@ -684,9 +843,15 @@ jobs:
           fi
 
   report-review-failure:
-    name: Report a failed review
-    needs: [fix, review]
-    if: needs.fix.outputs.pr_ready == 'true' && needs.review.result != 'success'
+    name: Report a review that did not pass
+    needs: [fix, review, verdict]
+    # Four ways the review does not pass the patch: it did not complete, it
+    # completed without a verdict, its verdict could not be read, or it read
+    # it and found something the policy says blocks. All four end the same
+    # way — no pull request — and all four have to say which one it was.
+    # This is the exact complement of the condition above: whatever does not
+    # let the patch through is reported.
+    if: needs.fix.outputs.pr_ready == 'true' && (needs.review.result != 'success' || needs.verdict.result != 'success' || (needs.verdict.outputs.status != 'clean' && needs.verdict.outputs.status != 'advisory'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -696,17 +861,38 @@ jobs:
           REPO: ${{ github.repository }}
           ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
           BRANCH: ${{ needs.fix.outputs.branch }}
+          BLOCKED: ${{ needs.verdict.outputs.blocked }}
+          COUNTS: ${{ needs.verdict.outputs.finding_counts }}
+          REVIEW_RESULT: ${{ needs.review.result }}
+          VERDICT_STATUS: ${{ needs.verdict.outputs.status }}
         run: |
           set -euo pipefail
+          if [ "$BLOCKED" = "true" ]; then
+            FOUND=$(python3 -c "
+          import json, sys
+          try:
+              counts = json.loads(sys.argv[1] or '{}')
+          except ValueError:
+              counts = {}
+          print(', '.join(f'{name} ×{number}' for name, number in sorted(counts.items()) if number) or 'nothing')
+          " "$COUNTS")
+            WHY="the AI review found a blocking finding in the patch: $FOUND"
+          elif [ "$REVIEW_RESULT" != "success" ]; then
+            WHY="the AI review did not complete"
+          elif [ "$VERDICT_STATUS" = "missing" ]; then
+            WHY="the AI review produced no verdict, so the patch was not reviewed"
+          else
+            WHY="the AI review's verdict could not be read, and a verdict that cannot be read is not a clean review"
+          fi
           EXISTING=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open \
             --json url -q '.[0].url // empty')
           if [ -n "$EXISTING" ]; then
             # The branch was force-pushed before the review ran, so the open
             # pull request now shows this patch without a passing review. Say
             # so; do not delete the branch under it.
-            gh issue comment "$ISSUE" --repo "$REPO" --body "The latest patch applied and its tests passed, but the AI review did not. The open draft pull request now carries that patch: $EXISTING"
+            gh issue comment "$ISSUE" --repo "$REPO" --body "The latest patch applied and its tests passed, but $WHY. The open draft pull request now carries that patch: $EXISTING"
           else
-            gh issue comment "$ISSUE" --repo "$REPO" --body "The patch applied and the tests passed, but the AI review did not. No pull request was opened. The run is at ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
+            gh issue comment "$ISSUE" --repo "$REPO" --body "The patch applied and the tests passed, but $WHY. No pull request was opened. The run is at ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
             # The branch is not attached to a pull request; remove it so a
             # later run does not trip over a stale one.
             git push origin --delete "$BRANCH" 2>/dev/null || true

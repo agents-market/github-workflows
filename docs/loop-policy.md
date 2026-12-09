@@ -60,12 +60,60 @@ limits:
   # filing, so keep the two in step until the review has a policy reader.
   max_open_prs: 3
 
+# The review gate: what the AI review found in the diff, and what the
+# repository says about it.
+review:
+  # false → the review never blocks a patch, it only reports. Default true.
+  on_diff: true
+  # The severities that stop the patch. A list is a floor, the way `fail_on`
+  # is: `high` blocks on a high finding and on a critical one. Empty (the
+  # default) blocks nothing — the first version of this gate is advisory.
+  block_on: []
+  # The severities that are reported without blocking. The default is the
+  # lowest one, because a review whose result nobody reads is a review that
+  # did not happen.
+  advisory_on: [low]
+
 # What a fix must follow. Written for a model that will edit this code:
 # concrete rules, not adjectives.
 conventions: |
   TypeScript monorepo (pnpm workspaces); vitest. A fix follows the file it
   edits: same imports, same assertion style, no new dependency.
 ```
+
+## Two gates, not one
+
+The loop checks a patch twice, and the two checks answer different questions.
+
+**The test gate** asks *does this patch prove anything?* A patch is accepted
+only when its new test is red on the old code and green on the patch. It
+sees one dimension: behaviour. It cannot see data loss, an auth mistake, an
+SSRF, a secret in a log — that is what the review is for.
+
+**The review gate** asks *did the review find something that must not ship?*
+The review runs on the diff and reports what it found; the policy says which
+of those stop the patch and which are only reported.
+
+| verdict | what it means | what happens |
+|---|---|---|
+| `blocked` | a finding at or above `review.block_on` | no pull request is opened |
+| `advisory` | findings that do not block | the patch opens; the findings are written on the issue |
+| `clean` | the review found nothing the policy names | the patch opens |
+| `missing` | the review produced no verdict at all | no pull request is opened; the issue says the review did not complete |
+
+`missing` is not `clean`. A review that did not complete is a review nobody
+read, and the two must not look the same in the receipt — nor in what the
+patch is allowed to do.
+
+The severities the review reports are `critical`, `high`, `medium`, `low`.
+The loop's own findings use `must_fix`, `should_fix`, `nice_to_have`. They
+are one scale: a policy may name either, and `must_fix` means what
+`critical` means.
+
+Nothing blocks until a repository says what should. The first version of
+this gate is advisory on purpose: a gate that blocks on a finding nobody has
+judged yet is a gate that blocks on noise. Measure the first twenty drafts,
+and harden it only when the false-positive rate is known.
 
 ## A crash is not a proof
 
@@ -107,6 +155,44 @@ A test that fixes a crash therefore has two ways through:
 `exit` does not change the classification: the receipt still records `runtime`
 or `build` in `gate.red.class`, so a reviewer can see what the red actually was.
 
+## The receipt
+
+One JSON file per run, uploaded as an artifact. It is the only record of
+what the loop produced, so it answers two questions: what did the loop do,
+and who decided.
+
+```json
+{
+  "schema": 1,
+  "finding":  { "id": "…", "path": "…", "severity": "…", "title": "…" },
+  "patch":    { "files": ["…"], "sha256": "…", "bytes": 1234 },
+  "test":     { "path": "…", "command": "…", "glob": "…", "require_test": true },
+  "gate":     { "result": "pass", "reason": null,
+                "red": { "exit": 1, "class": "assertion" },
+                "green": { "exit": 0 },
+                "ref": "…", "ref_sha": "…" },
+  "policy":   { "min_confidence": 0.5, "test_failure": "assertion" },
+  "run":      { "repository": "…", "run_id": "…", "sha": "…" },
+  "review":   { "status": "clean", "finding_counts": { "critical": 0 },
+                "max_severity": null, "ref": "…",
+                "block_on": [], "advisory_on": ["low"], "pipelines": [] }
+}
+```
+
+Two of these fields are the point of the whole thing:
+
+- **`gate.ref_sha`** is the commit the gate was fetched from. The gate is
+  code, and a tag that moves is not a version: a receipt that names a tag
+  says which name the gate had, not which gate ran. The ref is pinned to a
+  commit for the same reason.
+- **`review`** is what the review said about the same patch: the counts by
+  severity, the commit it ran against, the policy that was applied, and the
+  verdict. `review.status` is `missing` when the review produced no verdict
+  at all — which is not the same as `clean`.
+
+The gate writes what it judged; the review's half writes what the review
+said. One file, so one record answers both.
+
 ## What it does not hold
 
 - **Secrets.** `MINIMAX_API_KEY` stays in Settings → Secrets. A committed file
@@ -115,6 +201,10 @@ or `build` in `gate.red.class`, so a reviewer can see what the red actually was.
   in `LAZY_FIX_PROVIDER` / `LAZY_FIX_MODEL`.
 - **Pipeline pins.** `LAZY_FIX_VERSION` stays in the workflow, next to the run
   that uses it.
+- **The gate's own pin.** `LOOP_GATE_REF` stays in the workflow, next to the
+  run that fetches it: the gate is code, and the commit it came from is what
+  the receipt names. A repository that wants a gate of its own sets the
+  `LAZY_GATE_REF` variable.
 
 ## Precedence
 
@@ -124,6 +214,10 @@ or `build` in `gate.red.class`, so a reviewer can see what the red actually was.
 | `.agentsmarket/loop.yaml` | repository variables |
 | repository variables (`LAZY_FIX_*`) | workflow defaults |
 | workflow defaults | — |
+
+The `review:` block has no variable counterpart: what blocks a patch is the
+repository's own decision, and a decision that lives in a settings page
+nobody can diff is a decision nobody reviews.
 
 ## Writing it
 
