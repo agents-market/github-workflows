@@ -90,12 +90,14 @@ VERIFIED_DIR = 'VERIFIED_DIR'
 
 def patch_dir() -> Path:
     """Where the model's answer waits to be uploaded."""
-    return Path(os.environ.get(PATCH_DIR) or '/tmp/loop-patch')
+    default = Path(os.environ.get('RUNNER_TEMP') or '/tmp') / 'loop-patch'
+    return Path(os.environ.get(PATCH_DIR) or default)
 
 
 def verified_dir() -> Path:
     """Where the gate's verdict waits to be uploaded."""
-    return Path(os.environ.get(VERIFIED_DIR) or '/tmp/loop-verified')
+    default = Path(os.environ.get('RUNNER_TEMP') or '/tmp') / 'loop-verified'
+    return Path(os.environ.get(VERIFIED_DIR) or default)
 
 
 # A test file the fixer is shown is capped: a 120 000 character file is not
@@ -678,6 +680,10 @@ def has_answer(text: str) -> bool:
     """
     decoder, index = json.JSONDecoder(), 0
     clean = re.sub(r'\x1b\[[0-9;]*m', '', text)
+    # The agent CLI boxes its output; the gate strips the same prefix before
+    # it reads the answer, and an answer the gate can read must not be
+    # retried here as if the model had said nothing.
+    clean = re.sub(r'(?m)^\s*│ ?', '', clean)
     while True:
         found = clean.find('{', index)
         if found < 0:
@@ -1002,7 +1008,7 @@ def publish() -> int:
               f"{receipt.get('gate', {}).get('reason') or 'the receipt says no'}")
         return 1
     result = json.loads((verified / 'result.json').read_text())
-    changed = (verified / 'changed.txt').read_text().split()
+    changed_text = (verified / 'changed.txt').read_text()
     diff = (verified / 'fix.diff').read_text()
     # The gate wrote the diff against the base commit; this job starts from
     # it, so the patch applies cleanly or not at all.
@@ -1012,7 +1018,8 @@ def publish() -> int:
         error(f'the verified patch does not apply to this checkout: {applied.stderr.strip()}')
         return 1
     # The gate's own list of changed files is what is committed.
-    CHANGED_FILE.write_text('\n'.join(changed) + '\n')
+    CHANGED_FILE.write_text(
+        changed_text if changed_text.endswith('\n') else changed_text + '\n')
     RESULT_FILE.write_text(json.dumps(result))
     os.environ['BRANCH'] = result['branch']
     push()

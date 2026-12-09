@@ -484,6 +484,35 @@ conventions: |
               and manifest['branch'] == f"agentsmarket/fix-{'f' * 12}",
               json.dumps(manifest))
 
+    @case('the answer is read through the box the CLI draws')
+    def _(tmp: Path) -> None:
+        # The gate strips the agent CLI's box prefix before it reads the
+        # answer; the fix job must ask the same question, or it spends a
+        # second model call on an answer the gate can read.
+        boxed = '│ {"analysis": {"is_real": true}, "fix": {"edits": []}}\n'
+        check('the answer is read through the box the CLI draws',
+              loop_fix.has_answer(boxed))
+        check('  prose is not an answer',
+              not loop_fix.has_answer('I could not fix this.\n'))
+
+    @case('the handoff directories follow the runner temp')
+    def _(tmp: Path) -> None:
+        # The workflow uploads `${{ runner.temp }}/loop-patch` and downloads
+        # `${{ runner.temp }}/loop-verified`; the script's defaults must be
+        # the same directories, or the artifact is uploaded empty.
+        saved = os.environ.get('RUNNER_TEMP')
+        os.environ['RUNNER_TEMP'] = str(tmp)
+        try:
+            check('the handoff directories follow the runner temp',
+                  loop_fix.patch_dir() == tmp / 'loop-patch'
+                  and loop_fix.verified_dir() == tmp / 'loop-verified',
+                  f'{loop_fix.patch_dir()} {loop_fix.verified_dir()}')
+        finally:
+            if saved is None:
+                os.environ.pop('RUNNER_TEMP', None)
+            else:
+                os.environ['RUNNER_TEMP'] = saved
+
     @case('the verify job runs the test with no token and no key')
     def _(tmp: Path) -> None:
         # The gate scrubs a list of names from the environment it hands to

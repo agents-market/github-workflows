@@ -4,10 +4,8 @@
 # `docs/loop-policy.md` of agents-market/github-workflows; the logic of every
 # step below is in `scripts/loop-fix.py` and `scripts/loop-gate.py`, fetched
 # at `LOOP_GATE_REF`.
-#
-# The jobs are three trust levels: `fix` holds the provider key and writes the
-# patch, `verify` runs the model's test where no key and no token exist, and
-# `publish` pushes the patch.
+# The jobs are three trust levels: fix holds the key, verify runs the model's
+# test with no key or token, and publish pushes the patch.
 name: AI Issue Fix
 
 on:
@@ -186,6 +184,7 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -236,6 +235,8 @@ jobs:
     permissions:
       issues: write
       pull-requests: read
+      # No pull request to delete the branch with: the failed-review path removes it.
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Fetch the script
