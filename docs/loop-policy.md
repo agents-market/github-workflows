@@ -67,7 +67,7 @@ nothing else: no CLI, no marketplace identity, no key. The setup it needs is
 |---|---|
 | `plan` | `lazy-review` decides what is wrong and files one issue per finding. Nothing changes code. |
 | `issue` | the issue is the unit of work; a human may edit or close it. |
-| `propose` | a finding that cannot be patched mechanically becomes an **ADR-shaped issue** instead of a pull request: the problem, at least two options, the cost, the risk, the acceptance criteria and what would prove the proposal wrong. A human approves it; only then can a patch rung run. A finding that *can* be patched is patched as usual, and the draft is never merged from this path. |
+| `propose` | the policy marked this path as one where a human decides: the model writes the proposal — the problem, at least two options, the cost, the risk, the acceptance criteria and what would prove it wrong — and the loop files it as an issue. No pull request opens, and the path never merges. |
 | `patch` | the workflow opens a draft pull request whose new test fails before the fix and passes after it. |
 | `merge` | `auto_merge` is on AND the repository allows auto-merge: the draft is marked ready and merges when the checks pass. If the repository does not allow it, the run says so in the issue and leaves the pull request for a human; it does not fail. |
 | `release` | a separate workflow; the fix half never tags or publishes. |
@@ -291,19 +291,25 @@ A version 1 file behaves exactly as before. `paths:` without `version: 2` is
 an error, not an ignored block: a policy that silently does nothing is worse
 than one that refuses to load.
 
-## A finding that needs a decision
+## A path that is decided by a human
 
 A finding that cannot be patched mechanically used to end the run: the gate
 refused it, and the issue was told that the loop stopped. Under `propose` the
-run ends differently — the model writes the proposal, the report job files it
-as an issue, and no pull request is opened:
+run ends differently — the policy marked the path, and that is the answer.
 
-- the gate sees that the finding is real and not fixable, and writes the
-  proposal it was given onto its step output;
-- the report job reads it, and files it as an issue: the ADR block and the
+The model is asked for the proposal, not for a patch: the problem, at least
+two options, the cost, the risk, the acceptance criteria and what would prove
+the proposal wrong. The model is not asked whether the finding could have been
+patched: the policy says which paths are decided by a human.
+
+- the gate sees that the rung is `propose` and refuses the patch, whatever the
+  model wrote — the proposal travels on its step output;
+- the report job reads it and files it as an issue: the ADR block and the
   machine-readable finding, so the loop can read the finding back when a human
   approves the proposal;
 - the issue that carried the finding is told where the proposal is.
+
+No pull request opens, and a path under `propose` never merges.
 
 The proposal carries six fields, and the loop refuses one that does not carry
 them: `problem`, `options` (at least two — a proposal with one option is a

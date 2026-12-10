@@ -752,6 +752,9 @@ def build_inputs(root: Path, finding: dict, env: dict) -> dict:
         'repo_context': context[:4000],
         'require_test': (env.get('REQUIRE_TEST') or 'true') == 'true',
         'max_files': 3,
+        # What the policy wants for this path: a patch, or the proposal a
+        # human decides on. The rung is the policy's answer, not the model's.
+        'mode': env.get('MODE') or 'patch',
     }
 
 
@@ -760,12 +763,14 @@ def sources() -> int:
     root = WORKSPACE
     finding = json.loads(FINDING_FILE.read_text())
     values = resolved_policy(root)
+    rung, _ = effective_autonomy(values, finding.get('path', ''))
     env = {
         'PROVIDER': os.environ['PROVIDER'],
         'MODEL': os.environ['MODEL'],
         'TEST_COMMAND': values['test_command'],
         'REQUIRE_TEST': values['require_test'],
         'REPO_CONTEXT': values['repo_context'],
+        'MODE': 'propose' if rung == 'propose' else 'patch',
     }
     inputs = build_inputs(root, finding, env)
     INPUTS_FILE.write_text(json.dumps(inputs))

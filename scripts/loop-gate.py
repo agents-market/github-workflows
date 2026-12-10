@@ -213,16 +213,19 @@ def main() -> int:
     if not analysis.get('is_real'):
         fail('the finding is not real in the current checkout',
              analysis.get('explanation', ''))
-    if not analysis.get('fixable'):
-        # The policy may ask for a proposal instead of a patch: the finding is
-        # real, and answering it is a decision a model cannot make. The
+    if (os.environ.get('AUTONOMY') or '') == 'propose':
+        # The policy marked this path as one where a human decides. The
         # proposal travels to the report job, which files it as an issue — a
-        # proposal that lives in a log is a proposal nobody reads.
-        if (os.environ.get('AUTONOMY') or '') == 'propose':
-            adr = fix.get('adr')
-            if isinstance(adr, dict) and adr:
-                emit('proposal', json.dumps({'adr': adr, 'finding': finding},
-                                             separators=(',', ':')))
+        # proposal that lives in a log is a proposal nobody reads. No pull
+        # request opens, whatever the model wrote.
+        adr = fix.get('adr')
+        if not isinstance(adr, dict) or not adr:
+            fail('the path is proposed, and the model wrote no proposal')
+        emit('proposal', json.dumps({'adr': adr, 'finding': finding},
+                                    separators=(',', ':')))
+        fail('the path is proposed, not patched',
+             'the policy marked this path as one where a human decides')
+    if not analysis.get('fixable'):
         fail('the finding is not mechanically fixable',
              analysis.get('explanation', ''))
     confidence = float(fix.get('confidence') or 0)
