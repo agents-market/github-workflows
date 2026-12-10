@@ -1567,7 +1567,10 @@ def main(argv: list[str]) -> int:
     if len(argv) < 2 or argv[1] not in COMMANDS:
         print(f'usage: {Path(argv[0]).name} <{" | ".join(COMMANDS)}>', file=sys.stderr)
         return 2
-    return COMMANDS[argv[1]]() or 0
+    result = COMMANDS[argv[1]]()
+    # `policy` returns its values for the callers that import it; a
+    # subcommand's exit code is an int, and anything else is success.
+    return result if isinstance(result, int) else 0
 
 
 if __name__ == '__main__':

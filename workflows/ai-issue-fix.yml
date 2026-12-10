@@ -156,10 +156,9 @@ jobs:
     name: Review the fix
     needs: verify
     if: needs.verify.result == 'success'
-    # A pull request opened by GITHUB_TOKEN does not trigger `pull_request`, so the review is called explicitly. Pinned by SHA.
+    permissions: {contents: read, actions: read, pull-requests: write, issues: write}  # the reusable review declares writes; a caller must grant them
     uses: agents-market/github-workflows/.github/workflows/ai-review.yml@cef697f3c05e1085f68bc1b44d7524764c633a73
     with:
-      # The review of the fix is its own call; the reusable review reads MiniMax or OpenRouter keys only.
       provider: ${{ vars.LAZY_FIX_REVIEW_PROVIDER || 'minimax' }}
       model: ${{ vars.LAZY_FIX_REVIEW_MODEL }}
       diff_artifact: loop-verified-${{ github.run_id }}-${{ github.run_attempt }}
@@ -223,7 +222,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
-          # The gate's reason when it refused; the fixer's reason when there was no patch for the gate to look at.
           REASON: ${{ needs.verify.outputs.reason || needs.fix.outputs.reason }}
         run: python3 "$RUNNER_TEMP/loop-fix.py" explain
 
@@ -235,7 +233,6 @@ jobs:
     permissions:
       issues: write
       pull-requests: read
-      # No pull request to delete the branch with: the failed-review path removes it.
       contents: write
     steps:
       - uses: actions/checkout@v4
