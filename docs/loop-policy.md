@@ -65,9 +65,16 @@ nothing else: no CLI, no marketplace identity, no key. The setup it needs is
 
 A patch that breaks the suite is refused, and the refusal names the tests that
 broke. The loop asks for **one** more attempt: the second attempt reads the
-refusal out of the issue and is told which test broke before it writes a
-patch. One more model call per refusal, and it stops there — a second attempt
-that breaks the suite again is left for a human.
+refusal out of the issue, is told which test broke, and is shown the test file
+even when it scored below the cut that decides which tests travel with a fix.
+One more model call per refusal, and it stops there — a second attempt that
+breaks the suite again is left for a human.
+
+The tests the refusal names are the old behaviour, and the second attempt is
+told that: a test that asserts the behaviour the finding changes is what the
+fix updates, not evidence that the behaviour is intended. Without that line the
+model reads the broken test as the specification and calls the finding unreal —
+which is what happened on the first live proof (loop-smoke #28).
 
 The second attempt is a new run of the same workflow: the gate runs in the
 `verify` job and holds no key to ask the model with. It waits for the run that
