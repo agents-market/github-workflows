@@ -238,14 +238,12 @@ def severity_list(value, default: list[str]) -> str:
     return json.dumps([str(item).strip().lower() for item in value if str(item).strip()])
 
 
-# The rungs the policy file may name today. `propose` and `canary` are in the
-# schema and refused until their machinery exists: `propose` needs the ADR
-# output, and `canary` needs the measurement the issue sets as its kill
-# criterion. A reserved rung that parsed as `patch` would be a policy that
-# silently did less than it says.
-AUTONOMY_RUNGS = ('plan', 'issue', 'patch', 'manual', 'merge', 'release')
+# The rungs the policy file may name today. `canary` is in the schema and
+# refused until its machinery exists: it needs the measurement the issue sets
+# as its kill criterion. A reserved rung that parsed as `patch` would be a
+# policy that silently did less than it says.
+AUTONOMY_RUNGS = ('plan', 'issue', 'propose', 'patch', 'manual', 'merge', 'release')
 RESERVED_RUNGS = {
-    'propose': '`autonomy: propose` is not implemented yet; use `patch`',
     'canary': ('`autonomy: canary` is not enabled: at least 10 patches on the '
                'path must be read by a human, and the rollback fired once'),
 }
@@ -1321,6 +1319,86 @@ def comment_issue(body: str) -> None:
                     '--repo', os.environ['REPO'], '--body', body], check=True)
 
 
+# The proposal: the fields `loop#6` names, and the rule for calling it one.
+PROPOSAL_FIELDS = ('problem', 'options', 'cost', 'risk',
+                   'acceptance_criteria', 'what_kills_it')
+
+
+def proposal_ok(adr: dict) -> bool:
+    """The proposal carries what a decision needs, and two ways to decide.
+
+    A proposal with one option is not a proposal: it is a patch with extra
+    steps, and the human it asks to decide has nothing to decide between.
+    """
+    if not isinstance(adr, dict):
+        return False
+    if not all(str(adr.get(field) or '').strip() for field in PROPOSAL_FIELDS):
+        return False
+    options = adr.get('options')
+    criteria = adr.get('acceptance_criteria')
+    return (isinstance(options, list) and len(options) >= 2
+            and isinstance(criteria, list) and criteria)
+
+
+def proposal_body(adr: dict, finding: dict) -> str:
+    """The issue body: the proposal, and the finding it answers."""
+    options = '\n'.join(f'{index}. {option}'
+                         for index, option in enumerate(adr['options'], start=1))
+    criteria = '\n'.join(f'- {line}' for line in adr['acceptance_criteria'])
+    return f"""## Problem
+
+{adr['problem']}
+
+## Options
+
+{options}
+
+## Cost
+
+{adr['cost']}
+
+## Risk
+
+{adr['risk']}
+
+## Acceptance criteria
+
+{criteria}
+
+## What kills it
+
+{adr['what_kills_it']}
+
+---
+<!-- agentsmarket-proposal -->
+~~~~json
+{json.dumps(adr, indent=2, ensure_ascii=False)}
+~~~~
+<!-- agentsmarket-finding -->
+~~~~json
+{json.dumps(finding, indent=2, ensure_ascii=False)}
+~~~~
+"""
+
+
+def file_proposal(repo: str, adr: dict, finding: dict) -> str:
+    """File the proposal as an issue, and return its URL."""
+    title = f"propose: {finding.get('title') or 'a change'}"
+    body = proposal_body(adr, finding)
+    out = subprocess.check_output(['gh', 'issue', 'create', '--repo', repo,
+                                   '--title', title, '--body', body], text=True)
+    return out.strip()
+
+
+def proposal_text(reason: str, url: str) -> str:
+    """What the issue is told when the loop could not patch and proposed."""
+    return ('The loop could not answer this finding mechanically:\n\n'
+            f'> {reason}\n\n'
+            f'It filed the decision as a proposal instead: {url}\n\n'
+            'No pull request was opened. A human approves the proposal; only '
+            f'then can a patch rung run. The run is at {run_url()}.')
+
+
 def publish() -> int:
     """Apply the verified diff, push the branch and open the draft.
 
@@ -1382,16 +1460,17 @@ def publish() -> int:
         # policy file here: this job does not have it, and a file read
         # twice is two answers to one question.
         autonomy = receipt.get('autonomy') or {}
-        if autonomy.get('rung') == 'manual':
-            # The floor: a `manual` path rule outranks even an explicit
+        rung = autonomy.get('rung') or ''
+        if rung in ('manual', 'propose'):
+            # The floor: a rung below `merge` outranks even an explicit
             # `auto_merge: true` on the dispatch. Say which rule, because
             # the reader asked for a merge and did not get one.
             rule = autonomy.get('rule') or ''
             marked = f'`{rule}`' if rule else 'the policy'
-            error(f'auto_merge is on, but {marked} marks this path manual: no merge')
+            error(f'auto_merge is on, but {marked} marks this path {rung}: no merge')
             comment_issue(
                 'The patch is ready and `auto_merge` is on, but it was not merged: '
-                f'{marked} in `.agentsmarket/loop.yaml` marks this path `manual`. '
+                f'{marked} in `.agentsmarket/loop.yaml` marks this path `{rung}`. '
                 f'The draft waits for a human: {OPENED_URL}')
         else:
             os.environ['PR'] = OPENED_URL
@@ -1435,12 +1514,29 @@ def run_url() -> str:
 
 
 def explain() -> int:
-    """Tell the issue why no pull request was opened."""
+    """Tell the issue why no pull request was opened.
+
+    When the policy asked for a proposal, the finding also becomes an issue:
+    a decision a model cannot make is a thing a human reads, and a proposal
+    that lives in a run log is a proposal nobody sees.
+    """
     repo = os.environ['REPO']
     issue = os.environ['ISSUE']
     reason = os.environ.get('REASON', '')
-    existing = existing_fix_url(repo, issue)
-    body = explain_text(reason, existing, run_url())
+    proposal = os.environ.get('PROPOSAL', '')
+    body = explain_text(reason, existing_fix_url(repo, issue), run_url())
+    if proposal:
+        try:
+            data = json.loads(proposal)
+        except ValueError:
+            data = {}
+        adr = data.get('adr') if isinstance(data, dict) else {}
+        finding = data.get('finding') if isinstance(data, dict) else {}
+        if proposal_ok(adr):
+            body = proposal_text(reason, file_proposal(repo, adr, finding or {}))
+        else:
+            notice('the proposal is not a proposal: it does not carry the '
+                   'fields a decision needs, so no issue was filed')
     subprocess.run(['gh', 'issue', 'comment', issue, '--repo', repo, '--body', body], check=True)
     return 0
 

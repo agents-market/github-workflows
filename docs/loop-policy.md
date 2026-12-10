@@ -67,6 +67,7 @@ nothing else: no CLI, no marketplace identity, no key. The setup it needs is
 |---|---|
 | `plan` | `lazy-review` decides what is wrong and files one issue per finding. Nothing changes code. |
 | `issue` | the issue is the unit of work; a human may edit or close it. |
+| `propose` | a finding that cannot be patched mechanically becomes an **ADR-shaped issue** instead of a pull request: the problem, at least two options, the cost, the risk, the acceptance criteria and what would prove the proposal wrong. A human approves it; only then can a patch rung run. A finding that *can* be patched is patched as usual, and the draft is never merged from this path. |
 | `patch` | the workflow opens a draft pull request whose new test fails before the fix and passes after it. |
 | `merge` | `auto_merge` is on AND the repository allows auto-merge: the draft is marked ready and merges when the checks pass. If the repository does not allow it, the run says so in the issue and leaves the pull request for a human; it does not fail. |
 | `release` | a separate workflow; the fix half never tags or publishes. |
@@ -208,8 +209,7 @@ version: 2
 #   merge    mark it ready and enable auto-merge when the repository allows it
 #   manual   a draft only: the loop never merges this one, whatever else says
 #   release  a separate workflow; ai-issue-fix never tags or publishes
-# `propose` and `canary` are reserved by #6 and refused until their
-# machinery exists.
+# `canary` is reserved by #6 and refused until its machinery exists.
 autonomy: patch
 
 # Version 2: the rung may depend on the file the finding points at. Rules are
@@ -283,13 +283,36 @@ everywhere. Version 2 adds `paths:`.
 - `manual` is a floor. It outranks the global `autonomy: merge`, the
   `LAZY_FIX_AUTO_MERGE` variable, and an `auto_merge: true` dispatch: the draft
   opens and stays a draft, and the issue says which rule refused the merge.
-- `propose` and `canary` are reserved by #6 and refused until their machinery
-  exists. A policy that names one fails in the job that reads the policy,
-  before the model runs.
+- `propose` is a floor too: a path under it never merges, whatever else asks.
+- `canary` is reserved by #6 and refused until its machinery exists. A policy
+  that names one fails in the job that reads the policy, before the model runs.
 
 A version 1 file behaves exactly as before. `paths:` without `version: 2` is
 an error, not an ignored block: a policy that silently does nothing is worse
 than one that refuses to load.
+
+## A finding that needs a decision
+
+A finding that cannot be patched mechanically used to end the run: the gate
+refused it, and the issue was told that the loop stopped. Under `propose` the
+run ends differently — the model writes the proposal, the report job files it
+as an issue, and no pull request is opened:
+
+- the gate sees that the finding is real and not fixable, and writes the
+  proposal it was given onto its step output;
+- the report job reads it, and files it as an issue: the ADR block and the
+  machine-readable finding, so the loop can read the finding back when a human
+  approves the proposal;
+- the issue that carried the finding is told where the proposal is.
+
+The proposal carries six fields, and the loop refuses one that does not carry
+them: `problem`, `options` (at least two — a proposal with one option is a
+patch with extra steps), `cost`, `risk`, `acceptance_criteria` and
+`what_kills_it`.
+
+The fields are the caller's to enforce, not the pipeline's: a schema that
+refuses a one-option proposal makes the model retry, instead of making the
+caller refuse.
 
 ## A crash is not a proof
 
