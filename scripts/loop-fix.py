@@ -808,7 +808,14 @@ def build_inputs(root: Path, finding: dict, env: dict) -> dict:
         # than a second attempt that repeats it.
         context = (f'The previous attempt was refused: {previous[:600]}\n'
                    'Answer that: change the behaviour the finding is about and '
-                   'keep the suite green.\n' + context)
+                   'keep the suite green.\n'
+                   # The broken tests now travel with the attempt. A model that
+                   # reads them as intent calls the finding unreal and the
+                   # attempt is spent; the finding is the review's.
+                   'The tests the refusal names asserted the old behaviour: '
+                   'update them with the fix. A test that asserts the behaviour '
+                   'the finding changes is that old behaviour, not evidence '
+                   'that it is intended.\n' + context)
     return {
         'provider': env['PROVIDER'],
         'model': env['MODEL'],

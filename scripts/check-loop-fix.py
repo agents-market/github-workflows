@@ -684,7 +684,8 @@ paths:
         finally:
             loop_fix.PREVIOUS_FILE = saved
         check('the second attempt is told what the first one broke',
-              'the tests fail on the patch: tests/a.test.ts > it fails' in context,
+              'the tests fail on the patch: tests/a.test.ts > it fails' in context
+              and 'asserted the old behaviour' in context,
               context)
 
     @case('the second attempt is shown the test the first one broke')
