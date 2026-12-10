@@ -41,7 +41,9 @@ diff and no artifact.
 `ai-issue-fix.yml` in this repository is the reference copy adopters paste, and
 every step of it calls `scripts/loop-fix.py`, fetched at `LOOP_GATE_REF`: a
 change to the logic is a deliberate change to that file, never a side effect of
-a copy-paste. The fix job holds the provider key and a token that only reads the
+a copy-paste. The gate and the verdict script that file fetches are fetched
+at the commit the ref names, so a run is one commit and the receipt says which.
+The fix job holds the provider key and a token that only reads the
 issue; the verify job holds nothing and reads only the repository and the
 artifact; the publish job is the only one that writes.
 
@@ -91,9 +93,9 @@ publish step
 ```
 
 The test gate stays first and stays mandatory: a review is not a substitute for
-a test that failed on the old code. The verdict script is fetched at
-`LOOP_GATE_REF`, the way the gate is, and a verdict that cannot be read — a
-crash, or an answer outside the four — is a refusal, not a pass.
+a test that failed on the old code. The verdict script is fetched at the
+commit `LOOP_GATE_REF` names, the way the gate is, and a verdict that cannot be
+read — a crash, or an answer outside the four — is a refusal, not a pass.
 
 | `status` | What it means | What the run does |
 |---|---|---|
@@ -128,7 +130,7 @@ reported, and it blocks nothing.
 
 | Field | What it is |
 |---|---|
-| `gate.ref` / `gate.ref_sha` | the ref the gate was fetched at, and the commit it resolves to (`null` when a runner could not look it up — an offline runner is not a refusal) |
+| `gate.ref` / `gate.ref_sha` | the ref the gate was fetched at, and the commit it was fetched at (`null` when the runner could not resolve it — an offline runner is not a refusal) |
 | `review.status` | the four answers above |
 | `review.finding_counts` | severity → count, summed over every review pipeline |
 | `review.max_severity` / `review.ref` | the worst severity found, and the commit the review looked at |
