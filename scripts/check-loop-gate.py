@@ -451,9 +451,37 @@ def main() -> int:
         text = output.read_text() if output.is_file() else ''
         check('a finding that needs a decision travels on as a proposal',
               done.returncode != 0
-              and 'not mechanically fixable' in reason(failure)
+              and 'proposed, not patched' in reason(failure)
               and 'proposal<<AGENTSMARKET_EOF' in text
               and ADR['problem'] in text, reason(failure))
+
+    @case('a proposed path never patches, whatever the model wrote')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        done, failure, _, output = run_gate(
+            repo, result(
+                [{'file': 'calc.py', 'old_snippet': 'return price',
+                  'new_snippet': 'return price * 0.9'}],
+                test_path='tests/test_discount.py', test_content=NEW_TEST,
+                adr=ADR),
+            autonomy='propose')
+        text = output.read_text() if output.is_file() else ''
+        check('a proposed path never patches, whatever the model wrote',
+              done.returncode != 0
+              and 'proposed, not patched' in reason(failure)
+              and 'proposal<<AGENTSMARKET_EOF' in text, reason(failure))
+
+    @case('a proposed path without a proposal says so')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        done, failure, _, output = run_gate(
+            repo, result([], confidence=0.0, fixable=False),
+            autonomy='propose')
+        text = output.read_text() if output.is_file() else ''
+        check('a proposed path without a proposal says so',
+              done.returncode != 0
+              and 'wrote no proposal' in reason(failure)
+              and 'proposal' not in text, reason(failure))
 
     @case('a path that is not proposed offers no proposal')
     def _(tmp: Path) -> None:

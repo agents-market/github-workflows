@@ -1,7 +1,7 @@
 ---
 name: lazy-fix
 version: 0.1.5
-description: 'Turns one review finding into one mechanical patch and, when asked, a test — the exact old snippet and its replacement, for the caller to apply. When the finding is not mechanically fixable it returns the proposal a human decides on instead. Knows nothing about GitHub.'
+description: 'Turns one review finding into one mechanical patch and, when asked, a test — the exact old snippet and its replacement, for the caller to apply. When it cannot be patched — or the caller asks for a proposal — it returns the proposal a human decides on. Knows nothing about GitHub.'
 license: MIT
 author: agentsmarket-team
 price_usdc: 0
@@ -30,6 +30,8 @@ that replace them, and the caller applies them.
    one is asked for. When the finding is not mechanically fixable it writes no
    patch and returns the **proposal** instead: the problem, two options, the
    cost, the risk, the acceptance criteria, and what would prove it wrong.
+   With `mode: propose` it writes that proposal and no patch, whatever the
+   first pass said.
 
 The first stage takes the second one's decision as given: one finding, one
 fix, no second problem.
@@ -42,8 +44,7 @@ fix, no second problem.
 
 Not for a finding that needs an architectural change, and not for one whose
 quoted code is no longer in the checkout: the pipeline says so instead of
-inventing a patch — and for the first of those it returns the proposal a
-human decides on.
+inventing a patch — for the first, it returns the proposal.
 
 ## Configuration
 
@@ -54,12 +55,13 @@ human decides on.
 | `repo_context` | string (0..4000 chars) | `""` | What the project is, the conventions, how tests are run |
 | `require_test` | boolean | `true` | Whether a fix without a test may become a pull request |
 | `max_files` | integer | `2` | How many files one fix may touch |
+| `mode` | enum | `patch` | `propose` asks for the decision a human has to make, not for a patch |
 | `provider` | enum | `minimax` | `minimax` / `openrouter` / `opencode` / `openai` / `anthropic` / `replicate` |
 | `model` | string | `MiniMax-M3` | The model for this run — must be one the chosen provider carries |
 
 `max_files` is 2 for a reason: a behaviour change that an existing test
 asserts needs the source **and** that test. The caller passes the covering
-tests in `source_files`; the pipeline edits them through `edits[]`.
+tests in `source_files`.
 
 ## Output envelope
 
@@ -146,7 +148,7 @@ halves of the loop.
     provider: minimax
     model: MiniMax-M3
     pipeline_file: .agentsmarket/pipelines/lazy-fix@<version>/pipeline.yaml
-    inputs_json: '{"provider":"minimax","model":"MiniMax-M3","finding":{...},"source_files":{"src/x.ts":"..."},"require_test":true,"max_files":2}'
+    inputs_json: '{"finding":{...},"source_files":{"src/x.ts":"..."}}'
 ```
 
 The reference wiring is `workflows/ai-issue-fix.yml` in

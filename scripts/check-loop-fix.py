@@ -487,6 +487,21 @@ paths:
             check('a finding path cannot escape the repository',
                   'escapes the repository' in str(error), str(error))
 
+    @case('the inputs carry the mode the policy chose')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        (root / 'src').mkdir(parents=True)
+        (root / 'src' / 'a.ts').write_text('export const a = 1;\n')
+        env = {'PROVIDER': 'minimax', 'MODEL': 'MiniMax-M3',
+               'TEST_COMMAND': 'npm test', 'REQUIRE_TEST': 'true', 'REPO_CONTEXT': ''}
+        finding = {'id': 'f' * 12, 'path': 'src/a.ts', 'severity': 'must_fix',
+                   'title': 't'}
+        proposed = dict(env, MODE='propose')
+        check('the inputs carry the mode the policy chose',
+              loop_fix.build_inputs(root, finding, proposed)['mode'] == 'propose'
+              and loop_fix.build_inputs(root, finding, env)['mode'] == 'patch',
+              loop_fix.build_inputs(root, finding, proposed)['mode'])
+
     @case('the test that belongs to the source file is the one that is picked')
     def _(tmp: Path) -> None:
         root = tmp / 'repo'
