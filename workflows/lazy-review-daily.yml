@@ -1,8 +1,9 @@
 # Lazy Review — the audit half of the loop, on a schedule.
 #
 # Copy this file to `.github/workflows/lazy-review-daily.yml` in your
-# repository, set `MINIMAX_API_KEY` in Settings → Secrets, and the review runs
-# every night. It files one issue per new finding; the fix half is
+# repository, set one review key in Settings → Secrets (`MINIMAX_API_KEY` is the
+# reference; `OPENROUTER_API_KEY` and `OPENCODE_API_KEY` work too), and the
+# review runs every night. It files one issue per new finding; the fix half is
 # `ai-issue-fix.yml`.
 #
 # What it costs: one review is two model calls' worth of tokens on the model
@@ -59,8 +60,10 @@ env:
   LAZY_REVIEW_VERSION: '1.6.0'
   ADAPTER: opencode@1.1.0
   # `provider/model`. The default is the reference install; `openrouter`
-  # takes any model id behind it (e.g. openrouter/anthropic/claude-3.5-sonnet)
-  # and is configured by the step below.
+  # takes any model id behind it (e.g. openrouter/anthropic/claude-3.5-sonnet),
+  # and `opencode-go` is the Go plan (e.g. opencode-go/deepseek-v4.1-flash).
+  # The step below writes the provider block; the id is not the CLI's own
+  # `opencode`, which wants a sign-in a runner does not have.
   MODEL: ${{ vars.LAZY_REVIEW_MODEL || 'minimax/MiniMax-M3' }}
   # The adapter needs the agent CLI on PATH. The version is the one the
   # adapter was written against.
@@ -122,6 +125,7 @@ jobs:
         env:
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           MODEL: ${{ env.MODEL }}
         run: python3 "$RUNNER_TEMP/loop-review.py" model-config
 
@@ -173,6 +177,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           AGENTSMARKET_AUDIT_JOURNAL_DIR: ${{ runner.temp }}/agentsmarket-journal
           SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || '' }}
           MIN_SEVERITY: ${{ github.event_name == 'workflow_dispatch' && inputs.min_severity || '' }}
