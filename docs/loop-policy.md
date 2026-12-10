@@ -133,6 +133,9 @@ reported, and it blocks nothing.
 | `review.finding_counts` | severity → count, summed over every review pipeline |
 | `review.max_severity` / `review.ref` | the worst severity found, and the commit the review looked at |
 | `review.block_on` / `review.advisory_on` | the policy the verdict was made with, as it was read |
+| `autonomy.rung` | the rung the finding's path was under (`patch` by default) |
+| `autonomy.rule` | the `paths:` rule that chose it, when one did |
+| `autonomy.paths_sha` | sha256 of the `paths:` block, so two runs can be compared |
 
 The verify job uploads its copy as `loop-receipt-<run>-<attempt>` before the
 review runs, so that artifact has no `review` block. The one to read is
@@ -194,15 +197,28 @@ Actions to create and approve pull requests".
 ## The schema
 
 ```yaml
-version: 1
+version: 2
 
 # How far the loop may go without a human.
 #   plan     review only; nothing changes code
 #   issue    one issue per finding; a human triages
 #   patch    one draft pull request per issue (default)
 #   merge    mark it ready and enable auto-merge when the repository allows it
+#   manual   a draft only: the loop never merges this one, whatever else says
 #   release  a separate workflow; ai-issue-fix never tags or publishes
+# `propose` and `canary` are reserved by #6 and refused until their
+# machinery exists.
 autonomy: patch
+
+# Version 2: the rung may depend on the file the finding points at. Rules are
+# read top to bottom and the last match wins: write the general rules first.
+paths:
+  - when: 'docs/**|*.md|tests/**'
+    autonomy: merge
+  - when: 'src/**'
+    autonomy: patch
+  - when: '**/escrow*|**/payments*|**/relay*'
+    autonomy: manual
 
 tests:
   # The gate. A patch is accepted only when this command is red on the old
@@ -249,6 +265,29 @@ conventions: |
   TypeScript monorepo (pnpm workspaces); vitest. A fix follows the file it
   edits: same imports, same assertion style, no new dependency.
 ```
+
+## Per-path autonomy
+
+One scalar for a whole repository is the wrong control surface: a repository
+that also holds payments cannot say "faster on docs" without saying it
+everywhere. Version 2 adds `paths:`.
+
+- `when` is a `|`-separated list of shell globs (`fnmatch`), matched against
+  the finding's repository-relative path. `*` crosses directories.
+- Rules are read top to bottom and **the last match wins**. Write the general
+  rule first and the specific one last — the other order makes the specific
+  rule unreachable.
+- A path no rule matches inherits `autonomy:`.
+- `manual` is a floor. It outranks the global `autonomy: merge`, the
+  `LAZY_FIX_AUTO_MERGE` variable, and an `auto_merge: true` dispatch: the draft
+  opens and stays a draft, and the issue says which rule refused the merge.
+- `propose` and `canary` are reserved by #6 and refused until their machinery
+  exists. A policy that names one fails in the job that reads the policy,
+  before the model runs.
+
+A version 1 file behaves exactly as before. `paths:` without `version: 2` is
+an error, not an ignored block: a policy that silently does nothing is worse
+than one that refuses to load.
 
 ## A crash is not a proof
 
@@ -307,6 +346,10 @@ or `build` in `gate.red.class`, so a reviewer can see what the red actually was.
 | `.agentsmarket/loop.yaml` | repository variables |
 | repository variables (`LAZY_FIX_*`) | workflow defaults |
 | workflow defaults | — |
+
+`manual` is the one place the file outranks the dispatch: a path rule that
+marks a file manual keeps it a draft even when `auto_merge: true` is sent, and
+the run says which rule refused.
 
 ## Writing it
 

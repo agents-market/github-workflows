@@ -426,6 +426,26 @@ def main() -> int:
               done.returncode != 0 and 'has no test' in reason(failure),
               reason(failure))
 
+    @case('the receipt names the rung and the path rule that chose it')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        os.environ['AUTONOMY'] = 'manual'
+        os.environ['PATH_RULE'] = '**/payments*'
+        os.environ['PATH_POLICY_SHA'] = 'a' * 64
+        try:
+            _, _, receipt, _ = run_gate(repo, result(
+                [{'file': 'calc.py', 'old_snippet': 'return price',
+                  'new_snippet': 'return price * 0.9'}],
+                test_path='tests/test_discount.py', test_content=NEW_TEST,
+            ))
+        finally:
+            for name in ('AUTONOMY', 'PATH_RULE', 'PATH_POLICY_SHA'):
+                os.environ.pop(name, None)
+        data = json.loads(receipt.read_text())
+        check('the receipt names the rung and the path rule that chose it',
+              data['autonomy'] == {'rung': 'manual', 'rule': '**/payments*',
+                                   'paths_sha': 'a' * 64}, json.dumps(data['autonomy']))
+
     for name, fn in cases:
         with tempfile.TemporaryDirectory() as directory:
             try:

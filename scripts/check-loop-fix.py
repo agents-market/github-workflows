@@ -27,6 +27,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -242,6 +243,127 @@ conventions: |
         out = loop_fix.policy(root=root)
         check('nothing turns the merge rung on',
               out['auto_merge'] == '', out['auto_merge'])
+
+    @case('a version 2 policy chooses the rung by the finding path')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        root.mkdir()
+        policy_file(root, """
+version: 2
+autonomy: patch
+paths:
+  - when: 'src/**'
+    autonomy: merge
+  - when: 'src/payments/**'
+    autonomy: manual
+""")
+        os.environ['FINDING_PATH'] = 'src/payments/charge.py'
+        try:
+            out = loop_fix.policy(root=root)
+        finally:
+            os.environ.pop('FINDING_PATH', None)
+        check('a version 2 policy chooses the rung by the finding path',
+              out['autonomy'] == 'manual'
+              and out['path_rule'] == 'src/payments/**', str(out))
+        check('  the later matching rule wins: general first, specific last',
+              out['auto_merge'] == '', out['auto_merge'])
+
+        os.environ['FINDING_PATH'] = 'docs/readme.md'
+        try:
+            out = loop_fix.policy(root=root)
+        finally:
+            os.environ.pop('FINDING_PATH', None)
+        check('  an unknown path inherits the global rung',
+              out['autonomy'] == 'patch' and out['path_rule'] == ''
+              and out['auto_merge'] == '', str(out))
+
+    @case('a manual path does not merge, even when the dispatch asks')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        root.mkdir()
+        policy_file(root, """
+version: 2
+autonomy: merge
+paths:
+  - when: '**/payments*'
+    autonomy: manual
+""")
+        os.environ['DISPATCH_AUTO_MERGE'] = 'true'
+        os.environ['FINDING_PATH'] = 'packages/server/src/routes/payments.ts'
+        try:
+            out = loop_fix.policy(root=root)
+        finally:
+            os.environ.pop('DISPATCH_AUTO_MERGE', None)
+            os.environ.pop('FINDING_PATH', None)
+        check('a manual path does not merge, even when the dispatch asks',
+              out['autonomy'] == 'manual' and out['auto_merge'] == '', str(out))
+
+    @case('a paths block is an error without version 2')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        root.mkdir()
+        policy_file(root, """
+autonomy: patch
+paths:
+  - when: 'src/**'
+    autonomy: merge
+""")
+        try:
+            loop_fix.policy(root=root)
+            raised = False
+        except SystemExit:
+            raised = True
+        check('a paths block is an error without version 2', raised)
+
+    @case('a reserved rung is refused, not read as patch')
+    def _(tmp: Path) -> None:
+        for rung in ('canary', 'propose'):
+            root = tmp / rung
+            root.mkdir()
+            policy_file(root, f'autonomy: {rung}\n')
+            try:
+                loop_fix.policy(root=root)
+                raised = False
+            except SystemExit:
+                raised = True
+            check(f'  {rung} is refused until its machinery exists', raised)
+
+    @case('the manifest carries the rung, the rule and the policy hash')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        root.mkdir()
+        policy_file(root, """
+version: 2
+autonomy: patch
+paths:
+  - when: '**/payments*'
+    autonomy: manual
+""")
+        manifest = loop_fix.patch_manifest(
+            {'id': 'f' * 12, 'path': 'src/payments/charge.py'}, root=root)
+        check('the manifest carries the rung, the rule and the policy hash',
+              manifest['autonomy'] == 'manual'
+              and manifest['path_rule'] == '**/payments*'
+              and re.fullmatch(r'[0-9a-f]{64}', manifest['path_policy_sha'] or ''),
+              json.dumps(manifest))
+
+        other = tmp / 'other'
+        other.mkdir()
+        policy_file(other, """
+version: 2
+autonomy: patch
+paths:
+  - when: '**/escrow*'
+    autonomy: manual
+""")
+        again = loop_fix.patch_manifest(
+            {'id': 'f' * 12, 'path': 'src/payments/charge.py'}, root=other)
+        check('  a different block is a different hash',
+              again['path_policy_sha'] != manifest['path_policy_sha'],
+              f"{again['path_policy_sha']} == {manifest['path_policy_sha']}")
+        check('  and this path no longer matches a rule',
+              again['autonomy'] == 'patch' and again['path_rule'] == '',
+              str(again))
 
     # ----------------------------------------------------------- finding
 
@@ -847,6 +969,79 @@ conventions: |
         check('  the issue is told, and the patch goes on to be applied',
               log.is_file() and 'should_fix ×2' in log.read_text()
               and 'does not apply' in out, out)
+
+    @case('a manual path is not merged, even when auto_merge is on')
+    def _(tmp: Path) -> None:
+        # In-process: the decision is in `publish`, and what happens after it
+        # (push, the draft, the merge) is what the stubs replace.
+        env, repo, _ = publish_fixture(
+            tmp, 'version: 2\nautonomy: merge\n', {
+                'review_status': 'passed', 'review_finding_counts': '{}',
+                'review_max_severity': '', 'review_ref': 'c' * 40,
+                'review_pipelines': '[]'},
+            diff='--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-const a = 1;\n+const a = 2;\n')
+        manifest = {
+            'review_block_on': '[]', 'review_advisory_on': '["low"]',
+            'review_on_diff': 'true', 'gate_ref': 'latest', 'gate_sha': 'e' * 40,
+        }
+        (Path(env['VERIFIED_DIR']) / 'verify.json').write_text(json.dumps(
+            dict(manifest, autonomy='manual', path_rule='**/payments*',
+                 path_policy_sha='a' * 64)))
+        env['AUTO_MERGE'] = 'true'
+
+        done: list[str] = []
+        saved_funcs = (loop_fix.push, loop_fix.merge, loop_fix.comment_issue,
+                       loop_fix.open_pull_request)
+        loop_fix.push = lambda: 0
+        loop_fix.merge = lambda: done.append('merge') or 0
+        loop_fix.comment_issue = lambda body: done.append(body)
+
+        def fake_open():
+            loop_fix.OPENED_URL = 'https://example.test/pr/1'
+            return 0
+
+        loop_fix.open_pull_request = fake_open
+        saved_env, saved_cwd = dict(os.environ), os.getcwd()
+        saved_files = loop_fix.RESULT_FILE, loop_fix.VERDICT_FILE
+        loop_fix.RESULT_FILE = tmp / 'result.json'
+        loop_fix.VERDICT_FILE = VERDICT
+        loop_fix.OPENED_URL = ''
+        try:
+            os.environ.clear()
+            os.environ.update(env)
+            os.chdir(repo)
+            code = loop_fix.publish()
+        finally:
+            os.chdir(saved_cwd)
+            os.environ.clear()
+            os.environ.update(saved_env)
+            loop_fix.RESULT_FILE, loop_fix.VERDICT_FILE = saved_files
+        check('a manual path is not merged, even when auto_merge is on',
+              code == 0 and 'merge' not in done
+              and any('**/payments*' in item for item in done), str(done))
+
+        # The positive control: the same run without the rule merges, so the
+        # check above cannot pass because merging is broken.
+        (Path(env['VERIFIED_DIR']) / 'verify.json').write_text(json.dumps(
+            dict(manifest, autonomy='merge', path_rule='', path_policy_sha='')))
+        done.clear()
+        (repo / 'a.ts').write_text('const a = 1;\n')  # the first run applied it
+        loop_fix.OPENED_URL = ''
+        loop_fix.RESULT_FILE = tmp / 'result.json'
+        try:
+            os.environ.clear()
+            os.environ.update(env)
+            os.chdir(repo)
+            code = loop_fix.publish()
+        finally:
+            os.chdir(saved_cwd)
+            os.environ.clear()
+            os.environ.update(saved_env)
+            loop_fix.RESULT_FILE = saved_files[0]
+            (loop_fix.push, loop_fix.merge, loop_fix.comment_issue,
+             loop_fix.open_pull_request) = saved_funcs
+        check('  the same run without the rule reaches the merge',
+              code == 0 and 'merge' in done, str(done))
 
     for name, fn in cases:
         with tempfile.TemporaryDirectory() as directory:

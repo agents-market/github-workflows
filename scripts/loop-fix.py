@@ -37,6 +37,8 @@ than carry a copy.
 """
 from __future__ import annotations
 
+import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -236,11 +238,100 @@ def severity_list(value, default: list[str]) -> str:
     return json.dumps([str(item).strip().lower() for item in value if str(item).strip()])
 
 
+# The rungs the policy file may name today. `propose` and `canary` are in the
+# schema and refused until their machinery exists: `propose` needs the ADR
+# output, and `canary` needs the measurement the issue sets as its kill
+# criterion. A reserved rung that parsed as `patch` would be a policy that
+# silently did less than it says.
+AUTONOMY_RUNGS = ('plan', 'issue', 'patch', 'manual', 'merge', 'release')
+RESERVED_RUNGS = {
+    'propose': '`autonomy: propose` is not implemented yet; use `patch`',
+    'canary': ('`autonomy: canary` is not enabled: at least 10 patches on the '
+               'path must be read by a human, and the rollback fired once'),
+}
+
+
+def autonomy_value(value) -> str:
+    """One rung, validated. Empty means unset, which reads as `patch`."""
+    rung = text_of(value).lower()
+    if rung in RESERVED_RUNGS:
+        raise SystemExit(f'::error::{RESERVED_RUNGS[rung]}')
+    if rung and rung not in AUTONOMY_RUNGS:
+        raise SystemExit(f'::error::autonomy {rung!r} is not one of '
+                         f'{", ".join(AUTONOMY_RUNGS)}')
+    return rung
+
+
+def path_matches(when: str, path: str) -> bool:
+    """One `when:` line against one repository-relative path.
+
+    `when` is a `|`-separated list of shell globs, matched with `fnmatch`,
+    so `*` crosses directories and `**` needs no special case.
+    """
+    return any(fnmatch.fnmatchcase(path, pattern.strip())
+               for pattern in when.split('|') if pattern.strip())
+
+
+def path_rules(doc: dict) -> list[dict]:
+    """The `paths:` block, validated, in the order it was written.
+
+    Version 1 has no `paths:` and behaves exactly as before. A file that
+    carries the block without declaring version 2 would look like a policy
+    that did nothing, so it is an error, not a default.
+    """
+    version = text_of(doc.get('version')) or '1'
+    if version not in ('1', '2'):
+        raise SystemExit(f'::error::loop.yaml version {version!r} is not 1 or 2')
+    raw = doc.get('paths')
+    if raw is None:
+        return []
+    if version != '2':
+        raise SystemExit('::error::`paths:` needs `version: 2` in .agentsmarket/loop.yaml')
+    if not isinstance(raw, list):
+        raise SystemExit('::error::`paths:` is not a list of rules')
+    rules = []
+    for index, rule in enumerate(raw, start=1):
+        if not isinstance(rule, dict):
+            raise SystemExit(f'::error::path rule {index} is not a mapping')
+        when = text_of(rule.get('when'))
+        if not when:
+            raise SystemExit(f'::error::path rule {index} has no `when`')
+        rung = autonomy_value(rule.get('autonomy'))
+        if not rung:
+            raise SystemExit(f'::error::path rule {index} has no `autonomy`')
+        rules.append({'when': when, 'autonomy': rung})
+    return rules
+
+
+def path_policy_sha(rules: list[dict]) -> str:
+    """The receipt's hash: the rules themselves, not the file's whitespace."""
+    if not rules:
+        return ''
+    canonical = json.dumps(rules, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def effective_autonomy(values: dict, path: str) -> tuple[str, str]:
+    """The rung this finding's path is under, and the rule that chose it.
+
+    Rules are read top to bottom and the last match wins: the file is
+    written from the general to the specific, and the later rule is the
+    more specific one. An unknown path inherits `autonomy:`.
+    """
+    rung = values.get('autonomy') or 'patch'
+    rule = ''
+    for item in json.loads(values.get('path_rules') or '[]'):
+        if path and path_matches(item.get('when', ''), path):
+            rung, rule = item.get('autonomy') or 'patch', item.get('when', '')
+    return rung, rule
+
+
 def policy_values(doc: dict) -> dict:
     """The policy file as the flat set of values the workflow used."""
     tests = doc.get('tests') or {}
     limits = doc.get('limits') or {}
     review = doc.get('review') or {}
+    rules = path_rules(doc)
     return {
         'test_command': text_of(tests.get('command')),
         'setup_command': text_of(tests.get('setup')),
@@ -250,7 +341,9 @@ def policy_values(doc: dict) -> dict:
         'test_failure': text_of(tests.get('failure')),
         'max_open_prs': text_of(limits.get('max_open_prs')),
         'repo_context': text_of(doc.get('conventions')),
-        'autonomy': text_of(doc.get('autonomy')),
+        'autonomy': autonomy_value(doc.get('autonomy')),
+        'path_rules': json.dumps(rules, sort_keys=True, separators=(',', ':')),
+        'path_policy_sha': path_policy_sha(rules),
         'review_on_diff': text_of(review.get('on_diff', True)),
         'review_block_on': severity_list(review.get('block_on'), []),
         'review_advisory_on': severity_list(review.get('advisory_on'), ['low']),
@@ -259,26 +352,42 @@ def policy_values(doc: dict) -> dict:
 
 def auto_merge(dispatch: str, variable: str, autonomy: str) -> str:
     """The merge rung: a dispatch input wins, then the policy, then the
-    variable that predates the file."""
+    variable that predates the file.
+
+    `manual` is the exception: it is a floor under the whole ladder, so even
+    an explicit `auto_merge: true` on a dispatch does not merge that path.
+    """
+    if autonomy == 'manual':
+        return ''
     asked = (dispatch or '').lower() == 'true' or (variable or '').lower() == 'true'
     return 'true' if asked or autonomy in ('merge', 'release') else ''
 
 
 def policy(root: Path | None = None, path: Path | None = None) -> dict:
-    """Read the policy file and the merge rung; write the step outputs."""
+    """Read the policy file and the merge rung; write the step outputs.
+
+    The finding's path, when the caller has one, chooses the rung: the
+    global `autonomy:` is the default, and the last matching `paths:` rule
+    overrides it.
+    """
     root = Path(root or WORKSPACE)
     path = path or (root / '.agentsmarket' / 'loop.yaml')
     out: dict[str, str] = {}
+    rung = 'patch'
+    rule = ''
     if path.is_file():
         doc = load_yaml(path)
         out = policy_values(doc)
-        autonomy = out['autonomy']
-        print(f"policy: {path.relative_to(root)} — autonomy {autonomy or 'unset'}; "
+        rung, rule = effective_autonomy(out, os.environ.get('FINDING_PATH', ''))
+        out['autonomy'] = rung
+        out['path_rule'] = rule
+        print(f"policy: {path.relative_to(root)} — autonomy {rung}"
+              f"{f' by {rule!r}' if rule else ''}; "
               f"gate from {'loop.yaml' if out['test_command'] else 'repository variables'}")
     out['auto_merge'] = auto_merge(
         os.environ.get('DISPATCH_AUTO_MERGE', ''),
         os.environ.get('VAR_AUTO_MERGE', ''),
-        out.get('autonomy', ''),
+        rung,
     )
     for key, value in out.items():
         emit(key, value)
@@ -299,6 +408,12 @@ POLICY_DEFAULTS = {
     'test_failure': 'assertion',
     'max_open_prs': '',
     'repo_context': '',
+    # The rung of the ladder. `patch` is the default and the only one that
+    # is a patch; `manual`, `merge` and `release` change what happens after
+    # the draft opens, and `paths:` may pick a different one per finding.
+    'autonomy': '',
+    'path_rules': '[]',
+    'path_policy_sha': '',
     # The review: on by default, blocking nothing. A repository that has not
     # said what must not ship keeps the behaviour it had — the review reports,
     # the test gate proves.
@@ -403,6 +518,8 @@ def finding() -> int:
     FINDING_FILE.write_text(json.dumps(found))
     emit_plain('skip', 'false')
     emit_plain('label', label)
+    # The policy step runs after this one and chooses the rung from this path.
+    emit_plain('path', found.get('path', ''))
     print(f"finding {found['id'][:12]} — {found['severity']} — {found['path']}:{found.get('start_line')}")
     return 0
 
@@ -736,7 +853,7 @@ def failure_reason() -> str:
         return 'no usable patch after two attempts'
 
 
-def patch_manifest(finding: dict) -> dict:
+def patch_manifest(finding: dict, root: Path | None = None) -> dict:
     """What the verify job needs to know, besides the answer itself.
 
     The test command, the setup command and the rest are the policy of the
@@ -745,7 +862,8 @@ def patch_manifest(finding: dict) -> dict:
     the repository variables again, and a variable that changed between the
     two jobs would test something else than what was fixed.
     """
-    values = resolved_policy()
+    values = resolved_policy(root=root)
+    rung, rule = effective_autonomy(values, finding.get('path', ''))
     return {
         'test_command': values['test_command'],
         'setup_command': values['setup_command'],
@@ -755,6 +873,12 @@ def patch_manifest(finding: dict) -> dict:
         'test_failure': values['test_failure'],
         'issue_number': os.environ.get('ISSUE_NUMBER', ''),
         'branch': branch_for(finding),
+        # Which rung this finding's path is under, and the rule that chose
+        # it. The gate writes them into the receipt, so a run says why it
+        # merged — or did not — as well as what it tested.
+        'autonomy': rung,
+        'path_rule': rule,
+        'path_policy_sha': values.get('path_policy_sha', ''),
     }
 
 
@@ -1020,6 +1144,11 @@ def verify() -> int:
         'REQUIRE_TEST': manifest['require_test'],
         'TEST_FAILURE': manifest['test_failure'],
         'ISSUE_NUMBER': manifest['issue_number'],
+        # The rung the finding's path is under. The gate does not act on it;
+        # it writes it into the receipt, which is what a run is read from.
+        'AUTONOMY': manifest.get('autonomy', ''),
+        'PATH_RULE': manifest.get('path_rule', ''),
+        'PATH_POLICY_SHA': manifest.get('path_policy_sha', ''),
         'MIN_CONFIDENCE': os.environ.get('MIN_CONFIDENCE', '0.5'),
     })
     # The gate's own words reach the log: they are the reason the run
@@ -1225,8 +1354,20 @@ def publish() -> int:
     # The `merge` rung of the ladder: a repository that does not allow
     # auto-merge is a configuration, not a failure.
     if os.environ.get('AUTO_MERGE') == 'true' and OPENED_URL:
-        os.environ['PR'] = OPENED_URL
-        merge()
+        manifest = json.loads((verified / 'verify.json').read_text())
+        if manifest.get('autonomy') == 'manual':
+            # The floor: a `manual` path rule outranks even an explicit
+            # `auto_merge: true` on the dispatch. Say which rule, because
+            # the reader asked for a merge and did not get one.
+            rule = manifest.get('path_rule') or 'a `manual` path rule'
+            error(f'auto_merge is on, but {rule!r} marks this path manual: no merge')
+            comment_issue(
+                'The patch is ready and `auto_merge` is on, but it was not merged: '
+                f'`{rule}` in `.agentsmarket/loop.yaml` marks this path `manual`. '
+                f'The draft waits for a human: {OPENED_URL}')
+        else:
+            os.environ['PR'] = OPENED_URL
+            merge()
     return 0
 
 
