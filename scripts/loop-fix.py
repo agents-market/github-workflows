@@ -557,6 +557,9 @@ def finding() -> int:
         notice(label)
         emit_plain('skip', 'true')
         return 0
+    # The policy step chooses the rung from this path and the fixer looks the
+    # file up by it: keep the model's aside out of it.
+    found['path'] = finding_path(found.get('path'))
     FINDING_FILE.write_text(json.dumps(found))
     emit_plain('skip', 'false')
     emit_plain('label', label)
@@ -637,6 +640,18 @@ def clean_rel(value) -> str:
     while rel.startswith('./'):
         rel = rel[2:]
     return rel.lstrip('/')
+
+
+def finding_path(value) -> str:
+    """The file a finding points at, without the line or the aside.
+
+    The review's answer is a model's: `path` sometimes arrives as
+    "src/a.ts:2 (exported through src/b.ts:1)". The file it starts with is
+    the file the finding is about; the rest is the finding's prose.
+    """
+    rel = clean_rel(value)
+    rel = re.split(r':\d+', rel, maxsplit=1)[0]
+    return rel.split(' (', 1)[0].strip()
 
 
 def package_root(path: Path, root: Path) -> Path:
@@ -1008,8 +1023,18 @@ def patch() -> int:
     needs the first's file, and a step that reads a file the step before it
     wrote is a step that only works in that order.
     """
-    if sources():
-        return 1
+    try:
+        if sources():
+            return 1
+    except SystemExit as stop:
+        # A finding the fixer cannot be shown is a refusal, not a crash: the
+        # issue has to say why, and without this the comment is empty.
+        reason = (str(stop.code) if isinstance(stop.code, str)
+                  else 'the finding cannot be fixed')
+        emit_plain('pr_ready', 'false')
+        emit_plain('reason', reason)
+        notice(reason)
+        return 0
     return fix()
 
 

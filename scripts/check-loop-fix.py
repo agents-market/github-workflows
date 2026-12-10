@@ -431,6 +431,15 @@ paths:
         check('  an issue without the audit label is not a finding',
               loop_fix.read_finding(body, ['bug'])[0] is None)
 
+    @case('a path written with the line and the aside is the file it starts with')
+    def _(tmp: Path) -> None:
+        check('a path written with the line and the aside is the file it starts with',
+              loop_fix.finding_path('src/slug.ts:2 (exported through src/index.ts:1)')
+              == 'src/slug.ts'
+              and loop_fix.finding_path('./src/a.ts') == 'src/a.ts'
+              and loop_fix.finding_path('src/a.ts') == 'src/a.ts',
+              loop_fix.finding_path('src/slug.ts:2 (exported through src/index.ts:1)'))
+
     @case('a malformed finding block fails the run')
     def _(tmp: Path) -> None:
         bodies = [
@@ -490,6 +499,37 @@ paths:
         except SystemExit as error:
             check('a finding path cannot escape the repository',
                   'escapes the repository' in str(error), str(error))
+
+    @case('a finding whose file is not there is a refusal the issue can read')
+    def _(tmp: Path) -> None:
+        repo = tmp / 'repo'
+        repo.mkdir()
+        finding = tmp / 'finding.json'
+        finding.write_text(json.dumps({
+            'id': 'f' * 12, 'path': 'src/gone.ts', 'severity': 'must_fix',
+            'title': 't'}))
+        output = tmp / 'out'
+        env = {name: value for name, value in os.environ.items()
+               if name != 'GITHUB_OUTPUT'}
+        env.update({
+            'GITHUB_WORKSPACE': str(repo),
+            'FINDING_FILE': str(finding),
+            'GITHUB_OUTPUT': str(output),
+            'PROVIDER': 'minimax',
+            'MODEL': 'MiniMax-M3',
+            'TEST_COMMAND': 'npm test',
+            'REQUIRE_TEST': 'true',
+            'REPO_CONTEXT': '',
+        })
+        done = subprocess.run([sys.executable, str(FIX), 'patch'], env=env,
+                              capture_output=True, text=True, cwd=tmp)
+        written = output.read_text() if output.is_file() else ''
+        check('a finding whose file is not there is a refusal the issue can read',
+              done.returncode == 0
+              and 'pr_ready=false' in written
+              and ('reason=the finding points at a file that is not in the checkout: '
+                   'src/gone.ts') in written,
+              done.stdout + done.stderr + written)
 
     @case('the inputs carry the mode the policy chose')
     def _(tmp: Path) -> None:
