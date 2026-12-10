@@ -21,10 +21,10 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: 'The commit and path to review, e.g. "HEAD ." or "HEAD packages/api".'
+        description: 'The commit and path to review, e.g. "HEAD ." or "HEAD packages/api". Empty reviews what the repository variable LAZY_REVIEW_SCOPE names — the same scope as the schedule.'
         required: false
         type: string
-        default: 'HEAD .'
+        default: ''
       min_severity:
         description: 'The floor: must_fix, should_fix or nice_to_have.'
         required: false

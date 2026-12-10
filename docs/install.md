@@ -76,7 +76,8 @@ repository variable; without the file the same settings come from
 Actions → **Lazy Review (daily)** → Run workflow:
 
 - `dry_run`: `false`
-- `scope`: `HEAD .` (or `HEAD packages/api`)
+- `scope`: leave empty to review what `LAZY_REVIEW_SCOPE` names (the scheduled
+  scope); type `HEAD .` for the whole tree, or `HEAD packages/api`
 - `min_severity`: `should_fix`
 
 One issue per finding appears, labelled `agentsmarket-audit`. Then Actions →
