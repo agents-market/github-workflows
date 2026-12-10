@@ -1,7 +1,7 @@
 ---
 name: lazy-fix
 version: 0.1.4
-description: 'Turns one review finding into one mechanical patch and, when asked, a test — the exact old snippet and its replacement, for the caller to apply. Knows nothing about GitHub.'
+description: 'Turns one review finding into one mechanical patch and, when asked, a test — the exact old snippet and its replacement, for the caller to apply. When the finding is not mechanically fixable it returns the proposal a human decides on instead. Knows nothing about GitHub.'
 license: MIT
 author: agentsmarket-team
 price_usdc: 0
@@ -27,7 +27,10 @@ that replace them, and the caller applies them.
    support the claim, `is_real` is false and there is nothing to fix.
 2. **`propose_fix`** — the patch: one to `max_files` edits, each an exact
    `old_snippet` and its `new_snippet`, plus an explanation and a test when
-   one is asked for.
+   one is asked for. When the finding is not mechanically fixable it writes no
+   patch at all and returns the **proposal** instead: the problem, at least
+   two options, what each costs and risks, the acceptance criteria, and what
+   would prove the proposal wrong.
 
 The first stage takes the second one's decision as given: one finding, one
 fix, no second problem.
@@ -40,7 +43,8 @@ fix, no second problem.
 
 Not for a finding that needs an architectural change, and not for one whose
 quoted code is no longer in the checkout: the pipeline says so instead of
-inventing a patch.
+inventing a patch — and for the first of those it returns the proposal a
+human decides on.
 
 ## Configuration
 
@@ -89,6 +93,36 @@ tests in `source_files`; the pipeline edits them through `edits[]`.
 
 When the analysis says the finding is not real or not fixable, `edits` is
 empty and `confidence` is 0.0. The caller stops.
+
+When the finding is real but not mechanically fixable, `fix` carries the
+proposal instead of a patch:
+
+```json
+{
+  "analysis": { "is_real": true, "fixable": false, "confidence": 0.8 },
+  "fix": {
+    "edits": [],
+    "explanation": "",
+    "test_path": "",
+    "test_content": "",
+    "adr": {
+      "problem": "The slug is used as a URL segment and keeps punctuation, so the path it makes is not a legal segment.",
+      "options": [
+        "Strip every character that is not a letter, a digit or a hyphen.",
+        "Percent-encode the slug and let the caller decide."
+      ],
+      "cost": "One edit and a test; the second option changes every caller.",
+      "risk": "Stripping changes the slugs that exist today, so old links break.",
+      "acceptance_criteria": ["slugify('Hello, World!') is 'hello-world'", "every slug is a legal URL segment"],
+      "what_kills_it": "A caller that needs the punctuation back — then the second option is the answer."
+    },
+    "confidence": 0.0
+  }
+}
+```
+
+The proposal is for the caller to read, not to apply: the caller decides
+whether it becomes an issue, a patch or nothing.
 
 ## The rule the caller enforces
 
