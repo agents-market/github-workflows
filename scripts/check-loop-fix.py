@@ -293,7 +293,7 @@ paths:
               out['autonomy'] == 'patch' and out['path_rule'] == ''
               and out['auto_merge'] == '', str(out))
 
-    @case('a manual path does not merge, even when the dispatch asks')
+    @case('a manual path carries the request to the publish step')
     def _(tmp: Path) -> None:
         root = tmp / 'repo'
         root.mkdir()
@@ -311,8 +311,11 @@ paths:
         finally:
             os.environ.pop('DISPATCH_AUTO_MERGE', None)
             os.environ.pop('FINDING_PATH', None)
-        check('a manual path does not merge, even when the dispatch asks',
-              out['autonomy'] == 'manual' and out['auto_merge'] == '', str(out))
+        # The request travels on: the rule that refused it is named by the
+        # publish step, which reads the receipt, and the policy step does
+        # not have the rule in its outputs.
+        check('a manual path carries the request to the publish step',
+              out['autonomy'] == 'manual' and out['auto_merge'] == 'true', str(out))
 
     @case('a paths block is an error without version 2')
     def _(tmp: Path) -> None:
@@ -996,13 +999,14 @@ paths:
                 'review_max_severity': '', 'review_ref': 'c' * 40,
                 'review_pipelines': '[]'},
             diff='--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-const a = 1;\n+const a = 2;\n')
-        manifest = {
-            'review_block_on': '[]', 'review_advisory_on': '["low"]',
-            'review_on_diff': 'true', 'gate_ref': 'latest', 'gate_sha': 'e' * 40,
-        }
-        (Path(env['VERIFIED_DIR']) / 'verify.json').write_text(json.dumps(
-            dict(manifest, autonomy='manual', path_rule='**/payments*',
-                 path_policy_sha='a' * 64)))
+        # The rung is in the receipt, and only there: the artifact the
+        # publish job downloads does not carry the patch manifest, so a
+        # publish step that read it would fail before it could decide.
+        receipt_file = Path(env['VERIFIED_DIR']) / 'loop-receipt.json'
+        receipt = json.loads(receipt_file.read_text())
+        receipt['autonomy'] = {'rung': 'manual', 'rule': '**/payments*',
+                               'paths_sha': 'a' * 64}
+        receipt_file.write_text(json.dumps(receipt))
         env['AUTO_MERGE'] = 'true'
 
         done: list[str] = []
@@ -1038,8 +1042,8 @@ paths:
 
         # The positive control: the same run without the rule merges, so the
         # check above cannot pass because merging is broken.
-        (Path(env['VERIFIED_DIR']) / 'verify.json').write_text(json.dumps(
-            dict(manifest, autonomy='merge', path_rule='', path_policy_sha='')))
+        receipt['autonomy'] = {'rung': 'merge', 'rule': '', 'paths_sha': ''}
+        receipt_file.write_text(json.dumps(receipt))
         done.clear()
         (repo / 'a.ts').write_text('const a = 1;\n')  # the first run applied it
         loop_fix.OPENED_URL = ''
