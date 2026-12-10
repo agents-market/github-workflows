@@ -191,12 +191,13 @@ jobs:
 
       # The issue is filed by GITHUB_TOKEN, and a run caused by GITHUB_TOKEN
       # starts no other workflow — `issues: opened` included. The fix half is
-      # dispatched by name instead. Every issue still open is dispatched again
-      # on the next run — a fix whose tests failed is retried, and a fix whose
-      # pull request is open is skipped by the fix workflow without a model
-      # call. The dispatch stops at the headroom under the fix-pr ceiling: the
-      # ceiling is checked by the fix workflow too, but every run that starts
-      # before the first pull request exists would pass that check.
+      # dispatched by name instead. The review's own findings go first; the
+      # ones that never got an attempt fill the room left, oldest first, so a
+      # finding that lost the race is not a finding nobody fixes. A finding
+      # whose draft is open, or whose refusal the loop already answered, is
+      # not dispatched. The dispatch stops at the headroom under the fix-pr
+      # ceiling: every run that starts before the first pull request exists
+      # would pass the fix workflow's own check.
       - name: Start the fix for the open issues
         if: success() && (github.event_name != 'workflow_dispatch' || !inputs.dry_run)
         env:

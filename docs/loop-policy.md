@@ -86,6 +86,17 @@ Only a refusal a second attempt can answer is retried. A stale finding, a
 path a human decides, a test that guards nothing: those need a decision, and
 a second attempt would repeat the first.
 
+### The queue under the ceiling
+
+The review dispatches the findings it just filed first, then the ones still
+open that never got an attempt, oldest first, up to the headroom under
+`limits.max_open_prs`. A finding whose draft is open is not dispatched again —
+a dispatch reads as the operator asking for a replacement, and rewriting a
+draft a human is reading is not the queue's job. A finding the loop refused is
+left alone, with one exception: the report job asks for the second attempt, so
+a retryable refusal with no second attempt means that request failed, and the
+next review asks instead.
+
 ### The autonomy ladder — one rung per step, not a pile of booleans
 
 | Rung | What it means |

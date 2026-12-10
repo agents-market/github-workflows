@@ -14,16 +14,22 @@ that can quietly lose a rule, so the rules are checked here, one case each:
     reads the first object reads the progress;
   * only the issues the review filed or updated are dispatched;
   * the headroom under the ceiling is the arithmetic that decides how many
-    fixes may start;
+    fixes may start, and the findings that lost the race fill the room on a
+    later run — a draft that is open or a refusal the loop already answered is
+    left alone;
   * the summary counts what the answer says and invents nothing.
 
-Nothing here calls a model, the network or GitHub: the functions are
-imported and called with the arguments they would get.
+Nothing here calls a model or GitHub: the functions are imported and called
+with the arguments they would get, and `dispatch` runs with a stub `gh` on
+PATH.
 """
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -134,6 +140,80 @@ def main() -> int:
               str([loop_review.headroom(3, n) for n in (0, 1, 3, 9)]))
         check('  a ceiling of zero means no ceiling',
               loop_review.headroom(0, 0) == 0)
+
+    # ----------------------------------------------------------- dispatch
+
+    @case('the waiting findings fill the room, a draft or an answered refusal does not')
+    def _() -> None:
+        tmp = Path(tempfile.mkdtemp())
+        bin_dir = tmp / 'bin'
+        bin_dir.mkdir()
+        log = tmp / 'gh.log'
+        (bin_dir / 'gh').write_text(
+            '#!/usr/bin/env python3\n'
+            'import json, os, sys\n'
+            'argv = sys.argv[1:]\n'
+            'with open(os.environ["GH_LOG"], "a") as f:\n'
+            '    f.write(" ".join(argv) + "\\n")\n'
+            'if argv[:2] == ["pr", "list"]:\n'
+            '    for issue in json.loads(os.environ["PR_ISSUES"]):\n'
+            '        print(f"<!-- agentsmarket-fix-issue:{issue} -->")\n'
+            'elif argv[:2] == ["issue", "list"]:\n'
+            '    print(os.environ["ISSUES_JSON"])\n'
+            'elif argv[:2] == ["issue", "view"]:\n'
+            '    print(os.environ.get("COMMENTS_" + argv[2], ""))\n')
+        (bin_dir / 'gh').chmod(0o755)
+        review = tmp / 'review.out'
+        review.write_text(json.dumps({'actions': [
+            {'action': 'create', 'issue': 'https://github.com/o/r/issues/101'},
+            {'action': 'create', 'issue': 'https://github.com/o/r/issues/102'},
+        ]}))
+        # What `gh issue list` returns: newest first, and one issue that is
+        # not a finding.
+        issues = [
+            {'number': 105, 'createdAt': '2026-12-10T05:00:00Z',
+             'labels': [{'name': 'agentsmarket-audit:eeee'}]},
+            {'number': 104, 'createdAt': '2026-12-10T04:00:00Z',
+             'labels': [{'name': 'agentsmarket-audit:dddd'}]},
+            {'number': 103, 'createdAt': '2026-12-10T03:00:00Z',
+             'labels': [{'name': 'agentsmarket-audit:cccc'}]},
+            {'number': 102, 'createdAt': '2026-12-10T02:00:00Z',
+             'labels': [{'name': 'agentsmarket-audit:bbbb'}]},
+            {'number': 99, 'createdAt': '2026-12-10T01:00:00Z',
+             'labels': [{'name': 'agentsmarket-live'}]},
+        ]
+        env = {name: value for name, value in os.environ.items()
+               if name not in ('GITHUB_OUTPUT', 'GITHUB_STEP_SUMMARY')}
+        env.update({
+            'PATH': f'{bin_dir}:{os.environ["PATH"]}',
+            'GH_LOG': str(log),
+            'REPO': 'o/r',
+            'MAX_OPEN_PRS': '3',
+            'RUNNER_TEMP': str(tmp),
+            'REVIEW_FILE': str(review),
+            'PR_ISSUES': '["102"]',
+            'ISSUES_JSON': json.dumps(issues),
+            # 103 was refused twice: the loop had its say.
+            'COMMENTS_103': (
+                '<!-- agentsmarket-refusal: the finding is not real in the current checkout -->\n'
+                '<!-- agentsmarket-refusal: the tests fail on the patch: tests/a.test.ts > x -->'),
+            # 104 was refused once for a broken suite, and the second attempt
+            # was never asked for: the request failed.
+            'COMMENTS_104': (
+                '<!-- agentsmarket-refusal: the tests fail on the patch: '
+                'tests/a.test.ts > x -->'),
+        })
+        done = subprocess.run([sys.executable, str(REVIEW), 'dispatch'], env=env,
+                              capture_output=True, text=True, cwd=tmp)
+        called = log.read_text() if log.is_file() else ''
+        check('the waiting findings fill the room, a draft or an answered refusal does not',
+              done.returncode == 0
+              and called.count('workflow run') == 2
+              and 'issue_number=101' in called
+              and 'issue_number=104' in called
+              and 'issue_number=102' not in called
+              and 'issue_number=105' not in called,
+              done.stdout + done.stderr + called)
 
     # ----------------------------------------------------------- summary
 

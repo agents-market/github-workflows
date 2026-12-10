@@ -101,9 +101,10 @@ another workflow, so the dispatch is explicit).
 | one fix attempt | 2 (analyze, propose) — at most 2 attempts |
 | one fix review | 2 |
 
-The fix is dispatched only for issues the review filed, and the ceiling
+The fix is dispatched for the review's findings first and for the ones that
+never got an attempt after them, oldest first. The ceiling
 (`limits.max_open_prs`, default 3) stops the queue from growing faster than a
-human can read it.
+human can read it; a finding whose draft is open is not dispatched again.
 
 ## What it will not do
 
