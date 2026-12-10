@@ -39,6 +39,10 @@ VERDICT = Path(__file__).with_name('loop-verdict.py')
 _spec = importlib.util.spec_from_file_location('loop_fix', FIX)
 loop_fix = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(loop_fix)
+# The refusal the last attempt left is read from a file the finding step
+# writes. A check points it at a file of its own; the default would be a
+# file on the machine that runs the check.
+loop_fix.PREVIOUS_FILE = Path('/nonexistent/previous-refusal.txt')
 
 failures = 0
 
@@ -661,6 +665,83 @@ paths:
               done.returncode == 0 and 'issue create' not in filed
               and 'The loop tried to fix this finding and stopped' in filed,
               done.stdout + done.stderr + filed)
+
+    @case('the second attempt is told what the first one broke')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        (root / 'src').mkdir(parents=True)
+        (root / 'src' / 'a.ts').write_text('export const a = 1;\n')
+        previous = tmp / 'previous.txt'
+        previous.write_text('the tests fail on the patch: tests/a.test.ts > it fails\n')
+        saved, loop_fix.PREVIOUS_FILE = loop_fix.PREVIOUS_FILE, previous
+        try:
+            env = {'PROVIDER': 'minimax', 'MODEL': 'MiniMax-M3',
+                   'TEST_COMMAND': 'npm test', 'REQUIRE_TEST': 'true',
+                   'REPO_CONTEXT': ''}
+            finding = {'id': 'f' * 12, 'path': 'src/a.ts', 'severity': 'must_fix',
+                       'title': 't'}
+            context = loop_fix.build_inputs(root, finding, env)['repo_context']
+        finally:
+            loop_fix.PREVIOUS_FILE = saved
+        check('the second attempt is told what the first one broke',
+              'the tests fail on the patch: tests/a.test.ts > it fails' in context,
+              context)
+
+    @case('a refusal that broke the suite asks for one more attempt')
+    def _(tmp: Path) -> None:
+        env, repo, log = publish_fixture(tmp, 'autonomy: patch\n', REVIEW_PASSED)
+        env['REASON'] = 'the tests fail on the patch: tests/a.test.ts > it fails'
+        done = subprocess.run([sys.executable, str(FIX), 'explain'], env=env,
+                              capture_output=True, text=True, cwd=repo)
+        called = log.read_text() if log.is_file() else ''
+        check('a refusal that broke the suite asks for one more attempt',
+              done.returncode == 0
+              and 'workflow run ai-issue-fix.yml' in called
+              and 'issue_number=7' in called, done.stdout + done.stderr + called)
+        check('  the refusal is left on the issue',
+              'issue comment 7' in called
+              and 'agentsmarket-refusal' in called, called)
+
+    @case('a refusal that needs a decision does not ask for another attempt')
+    def _(tmp: Path) -> None:
+        env, repo, log = publish_fixture(tmp, 'autonomy: patch\n', REVIEW_PASSED)
+        env['REASON'] = 'the finding is not mechanically fixable'
+        done = subprocess.run([sys.executable, str(FIX), 'explain'], env=env,
+                              capture_output=True, text=True, cwd=repo)
+        called = log.read_text() if log.is_file() else ''
+        check('a refusal that needs a decision does not ask for another attempt',
+              done.returncode == 0 and 'workflow run' not in called,
+              done.stdout + done.stderr + called)
+
+    @case('a second attempt does not ask for a third')
+    def _(tmp: Path) -> None:
+        bin_dir = tmp / 'bin'
+        bin_dir.mkdir()
+        log = tmp / 'gh.log'
+        (bin_dir / 'gh').write_text(
+            '#!/usr/bin/env python3\n'
+            'import os, sys\n'
+            'with open(os.environ["GH_LOG"], "a") as f:\n'
+            '    f.write(" ".join(sys.argv[1:]) + "\\n")\n'
+            'if "--json" in sys.argv and "comments" in sys.argv:\n'
+            '    print(\'{"comments": [{"body": "<!-- agentsmarket-refusal: '
+            'the tests fail on the patch: tests/a.test.ts > it fails -->"}]}\')\n')
+        (bin_dir / 'gh').chmod(0o755)
+        env = {name: value for name, value in os.environ.items() if name != 'GITHUB_OUTPUT'}
+        env.update({
+            'PATH': f'{bin_dir}:{os.environ["PATH"]}',
+            'GH_LOG': str(log),
+            'REPO': 'o/r',
+            'ISSUE': '7',
+            'REASON': 'the tests fail on the patch: tests/a.test.ts > it fails',
+            'RUNNER_TEMP': str(tmp),
+        })
+        done = subprocess.run([sys.executable, str(FIX), 'explain'], env=env,
+                              capture_output=True, text=True)
+        called = log.read_text() if log.is_file() else ''
+        check('a second attempt does not ask for a third',
+              done.returncode == 0 and 'workflow run' not in called,
+              done.stdout + done.stderr + called)
 
     @case('the fixer is asked twice and never more')
     def _(tmp: Path) -> None:

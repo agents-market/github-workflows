@@ -61,6 +61,24 @@ The verify job brings its own package manager — `pnpm test` needs one — and
 nothing else: no CLI, no marketplace identity, no key. The setup it needs is
 `corepack enable`, and that is all it gets.
 
+### The second attempt
+
+A patch that breaks the suite is refused, and the refusal names the tests that
+broke. The loop asks for **one** more attempt: the second attempt reads the
+refusal out of the issue and is told which test broke before it writes a
+patch. One more model call per refusal, and it stops there — a second attempt
+that breaks the suite again is left for a human.
+
+The second attempt is a new run of the same workflow: the gate runs in the
+`verify` job and holds no key to ask the model with. It waits for the run that
+asked for it — the concurrency group is the issue — and it does not ask for a
+third: the refusal is on the issue, and a refusal that is already there means
+this run was the second attempt.
+
+Only a refusal a second attempt can answer is retried. A stale finding, a
+path a human decides, a test that guards nothing: those need a decision, and
+a second attempt would repeat the first.
+
 ### The autonomy ladder — one rung per step, not a pile of booleans
 
 | Rung | What it means |
