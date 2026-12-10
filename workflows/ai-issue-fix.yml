@@ -214,8 +214,8 @@ jobs:
     # A job that needs a failed job is skipped unless the condition says otherwise; `always()` would write on the issue of a cancelled run too.
     if: ${{ !cancelled() && needs.fix.outputs.skipped != 'true' && (needs.fix.outputs.pr_ready != 'true' || needs.verify.result == 'failure') }}
     runs-on: ubuntu-latest
-    # The issue is written and nothing else is; the pull requests are read, because the comment names the draft that is already open.
-    permissions: {issues: write, pull-requests: read}
+    # The issue is written and nothing else is; the pull requests are read, because the comment names the draft that is already open. `actions: write` is for the one more attempt a refusal asks for.
+    permissions: {issues: write, pull-requests: read, actions: write}
     steps:
       - name: Fetch the script
         run: curl -fsSL "https://raw.githubusercontent.com/agents-market/github-workflows/${LOOP_GATE_REF}/scripts/loop-fix.py" -o "$RUNNER_TEMP/loop-fix.py" && python3 -m py_compile "$RUNNER_TEMP/loop-fix.py"

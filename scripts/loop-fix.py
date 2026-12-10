@@ -57,6 +57,14 @@ RESULT_FILE = Path(os.environ.get('RESULT_FILE') or '/tmp/result.json')
 CHANGED_FILE = Path(os.environ.get('CHANGED_FILE') or '/tmp/changed.txt')
 FAILURE_FILE = Path(os.environ.get('FAILURE_FILE') or '/tmp/last-failure.json')
 
+# The refusal the last attempt left on the issue. The finding step reads it
+# and the fix step tells the model, so a second attempt knows what the first
+# one broke.
+PREVIOUS_FILE = Path(os.environ.get('PREVIOUS_FILE') or '/tmp/previous-refusal.txt')
+
+# The refusal the loop writes on the issue, in a form the next run can read.
+REFUSAL_MARKER = re.compile(r'<!-- agentsmarket-refusal: (.*?) -->', re.S)
+
 # The paths the gate reads and writes. The gate has its own defaults; these
 # are here so the two scripts agree when a check moves them.
 GATE_FILE = Path(os.environ.get('GATE_FILE')
@@ -493,6 +501,38 @@ def read_finding(body: str, labels: list[str]) -> tuple[dict | None, str]:
     return finding, audit[0]
 
 
+def last_refusal(comments: list[dict]) -> str:
+    """The reason the last refusal left on the issue, or ''.
+
+    A refusal is a comment the loop wrote; the marker is how the next run
+    finds it among the comments a human wrote too.
+    """
+    reason = ''
+    for comment in comments:
+        for match in REFUSAL_MARKER.finditer(comment.get('body') or ''):
+            reason = match.group(1).strip()
+    return reason
+
+
+def previous_refusal() -> str:
+    """What the last attempt was refused for, if it was refused."""
+    try:
+        return PREVIOUS_FILE.read_text(errors='replace').strip()
+    except OSError:
+        return ''
+
+
+def retryable(reason: str) -> bool:
+    """Is this refusal one a second attempt can answer?
+
+    The patch broke the suite: the second attempt is told which test broke
+    and can answer it. A refusal that needs a decision — a stale finding, a
+    path a human decides, a test that guards nothing — is not retried: the
+    second attempt would repeat it and cost a call for nothing.
+    """
+    return reason.startswith('the tests fail on the patch')
+
+
 def finding() -> int:
     """Read the finding out of the issue."""
     if os.environ.get('EVENT') != 'workflow_dispatch':
@@ -504,10 +544,14 @@ def finding() -> int:
             return 0
     raw = subprocess.check_output([
         'gh', 'issue', 'view', os.environ['ISSUE'], '--repo', os.environ['REPO'],
-        '--json', 'number,title,body,labels',
+        '--json', 'number,title,body,labels,comments',
     ], text=True)
     issue = json.loads(raw)
     labels = [l['name'] for l in issue['labels']]
+    # The refusal the last attempt left, if there was one: the fix step tells
+    # the model, and a second attempt that knows what the first one broke is
+    # worth more than a second attempt that repeats it.
+    PREVIOUS_FILE.write_text(last_refusal(issue.get('comments') or []))
     found, label = read_finding(issue['body'] or '', labels)
     if found is None:
         notice(label)
@@ -744,6 +788,13 @@ def build_inputs(root: Path, finding: dict, env: dict) -> dict:
         'Tests live under tests/ or match *.test.* / *.spec.*; a test placed anywhere else '
         f'never runs. The caller runs: {env["TEST_COMMAND"]}.'
     )
+    previous = previous_refusal()
+    if previous:
+        # A second attempt that knows what the first one broke is worth more
+        # than a second attempt that repeats it.
+        context = (f'The previous attempt was refused: {previous[:600]}\n'
+                   'Answer that: change the behaviour the finding is about and '
+                   'keep the suite green.\n' + context)
     return {
         'provider': env['PROVIDER'],
         'model': env['MODEL'],
@@ -1495,21 +1546,55 @@ def existing_fix_url(repo: str, issue: str) -> str:
     ], text=True).strip()
 
 
+def issue_comments(repo: str, issue: str) -> list[dict]:
+    """The comments on the issue."""
+    raw = subprocess.check_output([
+        'gh', 'issue', 'view', issue, '--repo', repo, '--json', 'comments',
+    ], text=True)
+    try:
+        return json.loads(raw).get('comments') or []
+    except ValueError:
+        return []
+
+
 def explain_text(reason: str, existing: str, run_url: str) -> str:
     """The comment on the issue when no pull request was opened."""
+    # The marker is how the next attempt finds this refusal among the
+    # comments a human wrote too.
+    marker = f'\n\n<!-- agentsmarket-refusal: {reason} -->'
     if existing:
         return (
             'The loop tried to fix this finding and stopped:\n\n'
             f'> {reason}\n\n'
             'No new patch was pushed. The earlier draft for this finding is still '
             f'open and unchanged: {existing}\n\n'
-            f'The run is at {run_url}.'
+            f'The run is at {run_url}.' + marker
         )
     return (
         'The loop tried to fix this finding and stopped:\n\n'
         f'> {reason}\n\n'
-        f'Nothing was pushed. The run is at {run_url}.'
+        f'Nothing was pushed. The run is at {run_url}.' + marker
     )
+
+
+def ask_again(repo: str, issue: str) -> None:
+    """Ask for one more attempt at this finding.
+
+    The gate runs in another job and holds no key to ask the model with, so
+    the second attempt is a new run of this workflow. It waits for this one:
+    the concurrency group is the issue.
+
+    A dispatch that fails is a notice, not a failed run: the comment on the
+    issue is already written, and a human can re-run the workflow.
+    """
+    done = subprocess.run(['gh', 'workflow', 'run', 'ai-issue-fix.yml',
+                           '--repo', repo, '-f', f'issue_number={issue}'],
+                          capture_output=True, text=True)
+    if done.returncode != 0:
+        notice(f'the second attempt was not asked for: '
+               f'{(done.stderr or done.stdout).strip()[:200]}')
+        return
+    notice(f'the second attempt for #{issue} was asked for')
 
 
 def run_url() -> str:
@@ -1529,6 +1614,10 @@ def explain() -> int:
     issue = os.environ['ISSUE']
     reason = os.environ.get('REASON', '')
     proposal = os.environ.get('PROPOSAL', '')
+    # A refusal that is already on the issue: this run is the second attempt,
+    # and there is no third. The check reads the issue before the comment
+    # below is written, because that comment is a refusal too.
+    previous = last_refusal(issue_comments(repo, issue))
     body = explain_text(reason, existing_fix_url(repo, issue), run_url())
     if proposal:
         try:
@@ -1543,6 +1632,10 @@ def explain() -> int:
             notice('the proposal is not a proposal: it does not carry the '
                    'fields a decision needs, so no issue was filed')
     subprocess.run(['gh', 'issue', 'comment', issue, '--repo', repo, '--body', body], check=True)
+    if not previous and retryable(reason):
+        # The patch broke the suite. A second attempt that is told which test
+        # broke is worth the call.
+        ask_again(repo, issue)
     return 0
 
 
