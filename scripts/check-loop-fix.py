@@ -139,6 +139,22 @@ def main() -> int:
                   ('test_command', 'setup_command', 'working_directory',
                    'test_glob', 'max_open_prs', 'repo_context', 'autonomy')))
 
+    @case('the policy subcommand exits 0, as the workflow calls it')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        root.mkdir()
+        policy_file(root, 'version: 1\n')
+        output = tmp / 'gh-output'
+        env = {**os.environ, 'GITHUB_WORKSPACE': str(root),
+               'GITHUB_OUTPUT': str(output)}
+        done = subprocess.run([sys.executable, str(FIX), 'policy'], env=env,
+                              capture_output=True, text=True, cwd=root)
+        check('the policy subcommand exits 0, as the workflow calls it',
+              done.returncode == 0, done.stdout + done.stderr)
+        check('  and writes the outputs the next steps read',
+              output.is_file() and 'autonomy' in output.read_text(),
+              output.read_text() if output.is_file() else 'no GITHUB_OUTPUT')
+
     @case('the review policy is read, and advisory when the file says nothing')
     def _(tmp: Path) -> None:
         bare = tmp / 'bare'
