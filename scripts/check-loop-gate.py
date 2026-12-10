@@ -118,27 +118,41 @@ def make_repo(tmp: Path, calc: str = BASE_CALC, extra: dict[str, str] | None = N
     return repo
 
 
+ADR = {
+    'problem': 'The discount rule is spread over three call sites.',
+    'options': ['One function that owns the rule.',
+                'A table the call sites read.'],
+    'cost': 'One change and a test; the table touches every caller.',
+    'risk': 'The table makes the rule configurable, and nobody reads it.',
+    'acceptance_criteria': ['one place decides the discount'],
+    'what_kills_it': 'A caller that needs a different rule.',
+}
+
+
 def result(edits, test_path=None, test_content=None, confidence=0.9,
-           is_real=True, fixable=True):
+           is_real=True, fixable=True, adr=None):
+    fix = {
+        'confidence': confidence,
+        'explanation': 'the smallest patch',
+        'edits': edits,
+        'test_path': test_path,
+        'test_content': test_content,
+    }
+    if adr is not None:
+        fix['adr'] = adr
     return {
         'analysis': {
             'is_real': is_real,
             'fixable': fixable,
             'explanation': 'checked by the fixture',
         },
-        'fix': {
-            'confidence': confidence,
-            'explanation': 'the smallest patch',
-            'edits': edits,
-            'test_path': test_path,
-            'test_content': test_content,
-        },
+        'fix': fix,
     }
 
 
 def run_gate(repo: Path, payload: dict, *, finding=None, inputs=None,
              test_command=TEST_COMMAND, test_failure='assertion',
-             min_confidence='0.5', require_test='true'):
+             min_confidence='0.5', require_test='true', autonomy=''):
     tmp = repo.parent
     result_file = tmp / 'result.json'
     finding_file = tmp / 'finding.json'
@@ -172,6 +186,8 @@ def run_gate(repo: Path, payload: dict, *, finding=None, inputs=None,
         'GITHUB_RUN_ID': '1',
         'GITHUB_SHA': '0' * 40,
     })
+    if autonomy:
+        env['AUTONOMY'] = autonomy
     done = subprocess.run([sys.executable, str(GATE)], cwd=repo, env=env,
                           capture_output=True, text=True)
     return done, failure_file, receipt_file, output_file
@@ -425,6 +441,31 @@ def main() -> int:
         check('refuses a fix with no test',
               done.returncode != 0 and 'has no test' in reason(failure),
               reason(failure))
+
+    @case('a finding that needs a decision travels on as a proposal')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        done, failure, _, output = run_gate(
+            repo, result([], confidence=0.0, fixable=False, adr=ADR),
+            autonomy='propose')
+        text = output.read_text() if output.is_file() else ''
+        check('a finding that needs a decision travels on as a proposal',
+              done.returncode != 0
+              and 'not mechanically fixable' in reason(failure)
+              and 'proposal<<AGENTSMARKET_EOF' in text
+              and ADR['problem'] in text, reason(failure))
+
+    @case('a path that is not proposed offers no proposal')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        done, failure, _, output = run_gate(
+            repo, result([], confidence=0.0, fixable=False, adr=ADR),
+            autonomy='patch')
+        text = output.read_text() if output.is_file() else ''
+        check('a path that is not proposed offers no proposal',
+              done.returncode != 0
+              and 'not mechanically fixable' in reason(failure)
+              and 'proposal' not in text, reason(failure))
 
     @case('the receipt names the rung and the path rule that chose it')
     def _(tmp: Path) -> None:
