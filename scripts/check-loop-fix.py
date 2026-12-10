@@ -934,6 +934,58 @@ paths:
               and unresolved == {'ref': 'latest', 'sha': ''},
               f'{unrecorded} {unresolved}')
 
+    @case('the gate and the verdict are fetched by the commit the ref names')
+    def _(tmp: Path) -> None:
+        class FakeResponse:
+            def __init__(self, body: bytes) -> None:
+                self.body = body
+
+            def read(self) -> bytes:
+                return self.body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> bool:
+                return False
+
+        class FakeUrllib:
+            """A `urllib.request` that remembers the URLs it was asked for."""
+
+            def __init__(self) -> None:
+                self.urls: list[str] = []
+
+            @property
+            def request(self):
+                outer = self
+
+                class Request:
+                    @staticmethod
+                    def urlopen(url: str) -> FakeResponse:
+                        outer.urls.append(url)
+                        return FakeResponse(b'# a script\n')
+
+                return Request
+
+        fake = FakeUrllib()
+        saved = (loop_fix.urllib, loop_fix.gate_sha, loop_fix.GATE_FILE,
+                 loop_fix.VERDICT_FILE)
+        loop_fix.urllib = fake
+        loop_fix.gate_sha = lambda ref: 'f' * 40
+        loop_fix.GATE_FILE = tmp / 'loop-gate.py'
+        loop_fix.VERDICT_FILE = tmp / 'loop-verdict.py'
+        try:
+            gate = loop_fix.fetch_gate()
+            verdict = loop_fix.fetch_verdict()
+        finally:
+            (loop_fix.urllib, loop_fix.gate_sha, loop_fix.GATE_FILE,
+             loop_fix.VERDICT_FILE) = saved
+        check('the gate and the verdict are fetched by the commit the ref names',
+              gate == 'f' * 40 and verdict == 'f' * 40
+              and len(fake.urls) == 2
+              and all('f' * 40 in url and '/latest/' not in url for url in fake.urls),
+              str(fake.urls))
+
     @case('the publish job refuses a patch the review blocks')
     def _(tmp: Path) -> None:
         env, repo, log = publish_fixture(tmp, 'review:\n  block_on: [must_fix]\n',

@@ -941,27 +941,29 @@ def patch() -> int:
 # --------------------------------------------------------------- install
 
 
-def fetch_gate() -> int:
-    """Fetch the gate at `LOOP_GATE_REF`, the ref the caller trusts.
+def fetch_gate() -> str:
+    """Fetch the gate at the commit `LOOP_GATE_REF` names.
 
     The gate is a separate file at a separate path so that a change to it is
     a deliberate change and not a side effect of moving the caller. Fetching
     it here keeps the ref in one place: the workflow fetches this script,
     and this script fetches the gate.
+
+    The commit comes back with the file: that is what the receipt names, and
+    a commit looked up after the run may be a different one.
     """
     ref = os.environ.get('LOOP_GATE_REF', 'latest')
-    url = (f'https://raw.githubusercontent.com/agents-market/github-workflows/'
-           f'{ref}/scripts/loop-gate.py')
+    url, sha = gate_url(ref, 'loop-gate.py')
     target = GATE_FILE
     target.parent.mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(url) as response:  # noqa: S310 - the ref is pinned by the caller
+    with urllib.request.urlopen(url) as response:  # noqa: S310 - the URL is a commit of this repository
         body = response.read()
     target.write_bytes(body)
     # A script that does not compile is a broken gate, and a broken gate that
     # runs is worse than one that does not.
     compile(body, str(target), 'exec')
     print(f'gate fetched: {url} -> {target}')
-    return 0
+    return sha
 
 
 GATE_REPO = 'https://github.com/agents-market/github-workflows'
@@ -984,6 +986,19 @@ def gate_sha(ref: str) -> str | None:
             if re.fullmatch(r'[0-9a-f]{40}', sha):
                 return sha
     return None
+
+
+def gate_url(ref: str, script: str) -> tuple[str, str]:
+    """The URL of a script at a commit, and the commit it names.
+
+    The download is by commit: `latest` moves, and a script fetched by a ref
+    that moved between the resolution and the download is not the script the
+    receipt names. So the resolution comes first, and the receipt and the
+    file agree.
+    """
+    sha = gate_sha(ref)
+    return (f'https://raw.githubusercontent.com/agents-market/github-workflows/'
+            f'{sha or ref}/scripts/{script}', sha or '')
 
 
 def gate_identity(verified: Path) -> dict:
@@ -1127,10 +1142,12 @@ def verify() -> int:
     """
     stage = patch_dir()
     manifest = json.loads((stage / 'verify.json').read_text())
+    fetched = ''
     if not GATE_FILE.is_file():
-        # The gate is fetched at the ref the caller trusts, and the caller
-        # fetches this script at that ref too: one ref, one place.
-        fetch_gate()
+        # The gate is fetched at the commit the ref names, and the commit
+        # comes back with it: one ref, one place, and the receipt names the
+        # code that ran.
+        fetched = fetch_gate()
     gate_env = clean_env({
         'RESULT_FILE': str(stage / 'result.json'),
         'FINDING_FILE': str(stage / 'finding.json'),
@@ -1160,14 +1177,16 @@ def verify() -> int:
     # the only record of what the gate saw: it is copied out either way.
     if RECEIPT_FILE.is_file():
         shutil.copyfile(RECEIPT_FILE, verified / 'loop-receipt.json')
-    # Which commit the gate was fetched at. The lookup runs here, once, because
-    # this job is the one that fetched it; a lookup the runner cannot make is
-    # recorded as null rather than failing the gate.
+    # Which commit the gate was fetched at. The fetch is what says: a
+    # lookup made after the run can name a commit that did not run, and
+    # `latest` is a tag that moves.
     gate_ref = os.environ.get('LOOP_GATE_REF') or 'latest'
-    sha = gate_sha(gate_ref)
+    sha = fetched
     if not sha:
-        say(f'::warning::the gate ref {gate_ref} could not be resolved to a commit')
-    (verified / 'gate.json').write_text(json.dumps({'ref': gate_ref, 'sha': sha}) + '\n')
+        say(f'::warning::the commit the gate ran at is not known; '
+            f'the receipt records null for the ref {gate_ref}')
+    (verified / 'gate.json').write_text(
+        json.dumps({'ref': gate_ref, 'sha': sha or None}) + '\n')
     if not passed:
         reason = failure_reason()
         emit_plain('pr_ready', 'false')
@@ -1190,19 +1209,23 @@ def verify() -> int:
 # code. The patch it pushes is the diff the gate wrote and the gate tested.
 
 
-def fetch_verdict() -> int:
-    """Fetch the verdict script at `LOOP_GATE_REF`, and compile it."""
+def fetch_verdict() -> str:
+    """Fetch the verdict script at the commit `LOOP_GATE_REF` names.
+
+    The same commit the gate ran at: the verdict patches the receipt the
+    gate wrote, and a receipt read next to a verdict from another commit
+    says nothing about the run.
+    """
     ref = os.environ.get('LOOP_GATE_REF', 'latest')
-    url = (f'https://raw.githubusercontent.com/agents-market/github-workflows/'
-           f'{ref}/scripts/loop-verdict.py')
+    url, sha = gate_url(ref, 'loop-verdict.py')
     target = VERDICT_FILE
     target.parent.mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(url) as response:  # noqa: S310 - the ref is pinned by the caller
+    with urllib.request.urlopen(url) as response:  # noqa: S310 - the URL is a commit of this repository
         body = response.read()
     target.write_bytes(body)
     compile(body, str(target), 'exec')
     print(f'verdict fetched: {url} -> {target}')
-    return 0
+    return sha
 
 
 VERDICT_STATUSES = ('blocked', 'advisory', 'clean', 'missing')
