@@ -39,6 +39,9 @@ NEW_ISSUES_FILE = Path(os.environ.get('NEW_ISSUES_FILE')
 
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
 ISSUE_URL = re.compile(r'/issues/(\d+)$')
+# The runtime's sentence for an answer that stops inside the JSON. It is not
+# an HTTP error: the provider answers 200 and stops.
+CUT_ANSWER = 'stops in the middle'
 
 
 # --------------------------------------------------------------- the answer
@@ -198,8 +201,10 @@ def run() -> int:
         REVIEW_FILE.write_text(done.stdout)
         if done.returncode == 0:
             return 0
-        print(f'::warning::the review failed on attempt {attempt} '
-              '(the provider or the agent CLI, not the code)')
+        detail = ('the provider stopped answering in the middle'
+                  if CUT_ANSWER in strip_ansi(done.stdout) + strip_ansi(done.stderr or '')
+                  else 'the provider or the agent CLI failed')
+        print(f'::warning::the review failed on attempt {attempt} — {detail}, not the code')
         subprocess.run(['sleep', '30'], check=False)
     return 1
 
@@ -221,13 +226,42 @@ def summary_lines(answer: dict | None) -> list[str]:
     return lines
 
 
+def failure_lines(text: str) -> list[str]:
+    """What a review that did not answer says — the cause, named.
+
+    A cut answer is not an HTTP error: the provider answers 200 and stops, so
+    there is no status to read and nothing in the log says why. A plan's
+    limit arrives like that, and so does an agent that was asked to read more
+    than it can answer; the two are told apart by the scope and the model,
+    and both are the operator's to change.
+    """
+    if CUT_ANSWER in text:
+        return [
+            '### Lazy review: no answer',
+            "The provider's answer stopped in the middle of the JSON — a cut answer.",
+            'There is no HTTP error to read: the provider answers 200 and stops. '
+            "A plan's limit arrives like this, and so does an agent that read "
+            'more than it could answer.',
+            'Give it less to read (LAZY_REVIEW_SCOPE), or ask another provider '
+            '(LAZY_REVIEW_MODEL).',
+        ]
+    return [
+        '### Lazy review: no answer',
+        'The agent CLI died before it answered — the provider or the CLI, '
+        'not the code.',
+    ]
+
+
 def summarize() -> int:
     """Write the step summary of the run."""
     if not REVIEW_FILE.exists():
-        write_summary(['No review output.'])
+        write_summary(failure_lines(''))
         return 0
     text = strip_ansi(REVIEW_FILE.read_text(errors='replace'))
     answer = last_answer(text, want=('actions', 'diff'))
+    if answer is None:
+        write_summary(failure_lines(text))
+        return 0
     write_summary(summary_lines(answer))
     return 0
 

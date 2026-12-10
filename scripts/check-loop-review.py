@@ -152,6 +152,20 @@ def main() -> int:
         check('the summary does not invent counts',
               '- issues: {}' in text and '### Lazy review' in text, text)
 
+    @case('a failed review names the cause')
+    def _() -> None:
+        cut = '\n'.join(loop_review.failure_lines(
+            "adapter 'opencode@1.1.0' printed an answer that stops in the middle: ..."))
+        check('a failed review names the cause',
+              'stopped in the middle' in cut
+              and '200' in cut
+              and 'LAZY_REVIEW_SCOPE' in cut
+              and 'LAZY_REVIEW_MODEL' in cut, cut)
+        dead = '\n'.join(loop_review.failure_lines(
+            "adapter 'opencode@1.1.0' failed: exit code 1"))
+        check('  a dead agent is not a cut answer',
+              'agent CLI died' in dead and '200' not in dead, dead)
+
     for name, fn in cases:
         with tempfile.TemporaryDirectory() as directory:
             try:
