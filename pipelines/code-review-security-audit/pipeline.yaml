@@ -30,8 +30,8 @@ inputs:
     type: string
     required: false
     default: minimax
-    enum: [minimax, openrouter, openai, anthropic, replicate]
-    description: "The LLM provider for this run (default: minimax). The model is the `model` input, and it must be one the chosen provider carries."
+    enum: [minimax, openrouter, openai, anthropic, replicate, opencode]
+    description: "The LLM provider for this run (default: minimax). The model is the `model` input, and it must be one the chosen provider carries. `opencode` is the OpenCode Go gateway; pass a model the plan serves, e.g. deepseek-v4.1-flash."
   model:
     type: string
     required: false
