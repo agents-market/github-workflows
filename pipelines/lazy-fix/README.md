@@ -28,9 +28,8 @@ that replace them, and the caller applies them.
 2. **`propose_fix`** — the patch: one to `max_files` edits, each an exact
    `old_snippet` and its `new_snippet`, plus an explanation and a test when
    one is asked for. When the finding is not mechanically fixable it writes no
-   patch at all and returns the **proposal** instead: the problem, at least
-   two options, what each costs and risks, the acceptance criteria, and what
-   would prove the proposal wrong.
+   patch and returns the **proposal** instead: the problem, two options, the
+   cost, the risk, the acceptance criteria, and what would prove it wrong.
 
 The first stage takes the second one's decision as given: one finding, one
 fix, no second problem.
@@ -98,31 +97,11 @@ When the finding is real but not mechanically fixable, `fix` carries the
 proposal instead of a patch:
 
 ```json
-{
-  "analysis": { "is_real": true, "fixable": false, "confidence": 0.8 },
-  "fix": {
-    "edits": [],
-    "explanation": "",
-    "test_path": "",
-    "test_content": "",
-    "adr": {
-      "problem": "The slug is used as a URL segment and keeps punctuation, so the path it makes is not a legal segment.",
-      "options": [
-        "Strip every character that is not a letter, a digit or a hyphen.",
-        "Percent-encode the slug and let the caller decide."
-      ],
-      "cost": "One edit and a test; the second option changes every caller.",
-      "risk": "Stripping changes the slugs that exist today, so old links break.",
-      "acceptance_criteria": ["slugify('Hello, World!') is 'hello-world'", "every slug is a legal URL segment"],
-      "what_kills_it": "A caller that needs the punctuation back — then the second option is the answer."
-    },
-    "confidence": 0.0
-  }
-}
+"adr": {"problem": "…", "options": ["…", "…"], "cost": "…", "risk": "…",
+        "acceptance_criteria": ["…"], "what_kills_it": "…"}
 ```
 
-The proposal is for the caller to read, not to apply: the caller decides
-whether it becomes an issue, a patch or nothing.
+The proposal is for the caller to read, not to apply.
 
 ## The rule the caller enforces
 
