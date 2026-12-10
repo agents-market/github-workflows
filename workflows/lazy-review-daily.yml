@@ -162,7 +162,7 @@ jobs:
       # and save this run's only on success: a failed run must not move the
       # baseline past findings it never filed.
       - name: Restore the audit journal
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/agentsmarket-journal
           key: lazy-review-journal-${{ github.repository_id }}-${{ github.run_id }}
@@ -207,7 +207,7 @@ jobs:
 
       - name: Save the audit journal
         if: success()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/agentsmarket-journal
           key: lazy-review-journal-${{ github.repository_id }}-${{ github.run_id }}
