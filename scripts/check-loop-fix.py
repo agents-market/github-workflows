@@ -687,6 +687,37 @@ paths:
               'the tests fail on the patch: tests/a.test.ts > it fails' in context,
               context)
 
+    @case('the second attempt is shown the test the first one broke')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        (root / 'src').mkdir(parents=True)
+        (root / 'src' / 'a.ts').write_text('export const a = 1;\n')
+        (root / 'src' / 'index.ts').write_text("export * from './a.js';\n")
+        # Four tests: the three the source name scores, and one that scored
+        # below the cut and broke anyway. A retry can only answer what it sees.
+        for name in ('a-one', 'a-two', 'a-three'):
+            (root / 'tests').mkdir(exist_ok=True)
+            (root / 'tests' / f'{name}.test.ts').write_text(
+                "import { a } from '../src/a.js';\n")
+        (root / 'tests' / 'far.test.ts').write_text(
+            "import { a } from '../src/index.js';\n")
+        previous = tmp / 'previous.txt'
+        previous.write_text(
+            'the tests fail on the patch: tests/far.test.ts > it fails\n')
+        saved, loop_fix.PREVIOUS_FILE = loop_fix.PREVIOUS_FILE, previous
+        try:
+            env = {'PROVIDER': 'minimax', 'MODEL': 'MiniMax-M3',
+                   'TEST_COMMAND': 'npm test', 'REQUIRE_TEST': 'true',
+                   'REPO_CONTEXT': ''}
+            finding = {'id': 'f' * 12, 'path': 'src/a.ts', 'severity': 'must_fix',
+                       'title': 't'}
+            inputs = loop_fix.build_inputs(root, finding, env)
+        finally:
+            loop_fix.PREVIOUS_FILE = saved
+        check('the second attempt is shown the test the first one broke',
+              'tests/far.test.ts' in inputs['source_files'],
+              sorted(inputs['source_files']))
+
     @case('a refusal that broke the suite asks for one more attempt')
     def _(tmp: Path) -> None:
         env, repo, log = publish_fixture(tmp, 'autonomy: patch\n', REVIEW_PASSED)

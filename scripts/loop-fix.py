@@ -783,12 +783,26 @@ def build_inputs(root: Path, finding: dict, env: dict) -> dict:
         if candidate_rel not in files:
             files[candidate_rel] = read(root / candidate_rel, TEST_CAP)
 
+    previous = previous_refusal()
+    if previous:
+        # The refusal names the tests that broke. A second attempt that knows
+        # what the first one broke is worth more than one that repeats it —
+        # and it can only answer a test it can see, which is why those files
+        # travel with the second attempt even when they scored below the cut.
+        for match in re.finditer(r'[A-Za-z0-9_./-]+\.(?:test|spec)\.[cm]?[jt]sx?',
+                                 previous):
+            candidate = (root / match.group(0)).resolve()
+            if root not in candidate.parents or not candidate.is_file():
+                continue
+            broke_rel = candidate.relative_to(root).as_posix()
+            if broke_rel not in files and candidate.stat().st_size <= TEST_CAP:
+                files[broke_rel] = read(candidate, TEST_CAP)
+
     context = (env.get('REPO_CONTEXT') or '').strip()
     context = (context + '\n' if context else '') + (
         'Tests live under tests/ or match *.test.* / *.spec.*; a test placed anywhere else '
         f'never runs. The caller runs: {env["TEST_COMMAND"]}.'
     )
-    previous = previous_refusal()
     if previous:
         # A second attempt that knows what the first one broke is worth more
         # than a second attempt that repeats it.
