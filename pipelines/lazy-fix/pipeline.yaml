@@ -1,5 +1,5 @@
 # name: lazy-fix
-# version: 0.1.4
+# version: 0.1.5
 # description: Turns one review finding into one mechanical patch and, when asked, a test — the exact old snippet and its replacement, for the caller to apply. When the finding is not mechanically fixable it returns the proposal a human decides on instead. Knows nothing about GitHub.
 # price_usdc: 0
 # tags: ["autofix", "code-review", "lazy-review"]
@@ -25,7 +25,7 @@
 # put there, and the caller applies it and refuses a patch when the text is
 # not in the file byte for byte, or when an existing test is not updated.
 name: lazy-fix
-version: 0.1.4
+version: 0.1.5
 description: 'Turns one review finding into one mechanical patch and, when asked, a test — the exact old snippet and its replacement, for the caller to apply. When the finding is not mechanically fixable it returns the proposal a human decides on instead. Knows nothing about GitHub.'
 author_id: agentsmarket-team
 license: MIT

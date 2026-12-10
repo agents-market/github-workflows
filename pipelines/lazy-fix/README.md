@@ -1,6 +1,6 @@
 ---
 name: lazy-fix
-version: 0.1.4
+version: 0.1.5
 description: 'Turns one review finding into one mechanical patch and, when asked, a test — the exact old snippet and its replacement, for the caller to apply. When the finding is not mechanically fixable it returns the proposal a human decides on instead. Knows nothing about GitHub.'
 license: MIT
 author: agentsmarket-team
