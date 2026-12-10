@@ -175,6 +175,9 @@ def classify_red(output: str) -> str:
 # The failed tests, in the runner's own words. The runners write them in
 # three shapes: vitest writes " FAIL  file > suite > test", unittest writes
 # "FAIL: test_name (module.Class)" and pytest writes "FAILED file.py::test".
+# Vitest colours its output even when it is not a terminal, so the escape
+# codes come off before the lines are read.
+ANSI = re.compile(r'\x1b\[[0-9;]*m')
 FAILED_VITEST = re.compile(r'^\s*FAIL\s+(?P<name>\S.*?)\s*$')
 FAILED_UNITTEST = re.compile(r'^\s*(?:FAIL|ERROR):\s+(?P<name>\S+)\s+\((?P<cls>[^)]+)\)')
 FAILED_PYTEST = re.compile(r'^\s*FAILED\s+(?P<name>\S+::\S+)')
@@ -191,7 +194,7 @@ def failing_tests(detail: str, limit: int = 3) -> list[str]:
     was guessed is worse than no name.
     """
     names: list[str] = []
-    for line in detail.splitlines():
+    for line in ANSI.sub('', detail).splitlines():
         match = FAILED_VITEST.match(line)
         if match:
             name = match.group('name')

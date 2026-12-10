@@ -272,6 +272,24 @@ def main() -> int:
         check('a red run the runner does not name keeps the plain reason',
               done.returncode != 0 and text == 'the tests fail on the patch', text)
 
+    @case('a coloured failure is still read')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        # Vitest colours its output even when it is not a terminal.
+        (repo / 'red.txt').write_text(
+            '\x1b[1m\x1b[31m FAIL \x1b[39m\x1b[22m'
+            ' tests/x.test.ts > suite > test\n')
+        done, failure, _, _ = run_gate(
+            repo, result(
+                [{'file': 'calc.py', 'old_snippet': 'return price',
+                  'new_snippet': 'return price * 0.9'}],
+                test_path='tests/test_discount.py', test_content=NEW_TEST,
+            ),
+            test_command='cat red.txt; exit 1')
+        text = reason(failure)
+        check('a coloured failure is still read',
+              done.returncode != 0 and 'tests/x.test.ts > suite > test' in text, text)
+
     @case('refuses a patch that only edits tests')
     def _(tmp: Path) -> None:
         repo = make_repo(tmp)
