@@ -172,6 +172,44 @@ def classify_red(output: str) -> str:
     return 'unknown'
 
 
+# The failed tests, in the runner's own words. The runners write them in
+# three shapes: vitest writes " FAIL  file > suite > test", unittest writes
+# "FAIL: test_name (module.Class)" and pytest writes "FAILED file.py::test".
+FAILED_VITEST = re.compile(r'^\s*FAIL\s+(?P<name>\S.*?)\s*$')
+FAILED_UNITTEST = re.compile(r'^\s*(?:FAIL|ERROR):\s+(?P<name>\S+)\s+\((?P<cls>[^)]+)\)')
+FAILED_PYTEST = re.compile(r'^\s*FAILED\s+(?P<name>\S+::\S+)')
+
+
+def failing_tests(detail: str, limit: int = 3) -> list[str]:
+    """The names of the tests that failed, as the runner printed them.
+
+    A refusal that says only "the tests fail on the patch" sends the reader
+    to the run log. These names are what the reader needs to decide what to
+    do about it, so they travel with the reason.
+
+    A runner whose output names nothing leaves the reason alone: a name that
+    was guessed is worse than no name.
+    """
+    names: list[str] = []
+    for line in detail.splitlines():
+        match = FAILED_VITEST.match(line)
+        if match:
+            name = match.group('name')
+        else:
+            match = FAILED_UNITTEST.match(line)
+            if match:
+                name = f"{match.group('cls')}.{match.group('name')}"
+            else:
+                match = FAILED_PYTEST.match(line)
+                name = match.group('name') if match else ''
+        if not name or name in names:
+            continue
+        names.append(name[:160])
+        if len(names) >= limit:
+            break
+    return names
+
+
 def last_answer(raw: str):
     clean = re.sub(r'\x1b\[[0-9;]*m', '', raw)
     clean = re.sub(r'(?m)^\s*│ ?', '', clean)
@@ -353,7 +391,12 @@ def main() -> int:
     tests = subprocess.run(TEST_COMMAND, **options)
     receipt['gate']['green']['exit'] = tests.returncode
     if tests.returncode != 0:
-        fail('the tests fail on the patch', (tests.stdout + tests.stderr)[-4000:])
+        detail = (tests.stdout + tests.stderr)[-4000:]
+        names = failing_tests(detail)
+        reason = 'the tests fail on the patch'
+        if names:
+            reason += ': ' + '; '.join(names)
+        fail(reason, detail)
 
     # The pipeline is told to write a test that fails before the fix and
     # passes after. Only the caller can check the first half: run the suite
@@ -462,8 +505,8 @@ def revert():
 def fail(reason: str, detail: str = ''):
     """Write the reason, leave the tree as it was, and exit non-zero.
 
-    The workflow catches the exit and tries the model once more; the reason
-    is what the issue comment and the receipt carry.
+    The reason is what the issue comment and the receipt carry, and the
+    comment is the only thing a human reads: it has to name what failed.
     """
     revert()
     FAILURE_FILE.write_text(json.dumps({'reason': reason, 'detail': detail[:4000]}))

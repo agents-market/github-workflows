@@ -245,6 +245,33 @@ def main() -> int:
         check('  the receipt says fail',
               json.loads(receipt.read_text())['gate']['result'] == 'fail')
 
+    @case('a red run names the failing test')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        done, failure, _, _ = run_gate(repo, result(
+            [{'file': 'calc.py', 'old_snippet': 'return a + b',
+              'new_snippet': 'return a + b + 1'}],
+            test_path='tests/test_discount.py', test_content=NEW_TEST,
+        ))
+        text = reason(failure)
+        check('a red run names the failing test',
+              done.returncode != 0 and 'the tests fail on the patch' in text
+              and 'test_add' in text, text)
+
+    @case('a red run the runner does not name keeps the plain reason')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        done, failure, _, _ = run_gate(
+            repo, result(
+                [{'file': 'calc.py', 'old_snippet': 'return price',
+                  'new_snippet': 'return price * 0.9'}],
+                test_path='tests/test_discount.py', test_content=NEW_TEST,
+            ),
+            test_command='echo "the suite exploded"; exit 1')
+        text = reason(failure)
+        check('a red run the runner does not name keeps the plain reason',
+              done.returncode != 0 and text == 'the tests fail on the patch', text)
+
     @case('refuses a patch that only edits tests')
     def _(tmp: Path) -> None:
         repo = make_repo(tmp)
