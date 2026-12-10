@@ -207,8 +207,8 @@ The optional variables, and what they do:
 | `LAZY_FIX_REPO_CONTEXT` | empty | what the project is and the conventions to follow |
 | `LAZY_FIX_PROVIDER` | `minimax` | `minimax`, `openrouter` or `opencode`; `opencode` is the Go gateway (`/inference/go`) |
 | `LAZY_FIX_MODEL` | `MiniMax-M3` | a model the provider serves; with openrouter any id it routes, e.g. `anthropic/claude-3.5-sonnet` |
-| `LAZY_FIX_REVIEW_PROVIDER` | `minimax` | the review of the fix is its own call: `minimax` or `openrouter` — the reusable review has no Go door |
-| `LAZY_FIX_REVIEW_MODEL` | provider default | empty takes the provider's default (`MiniMax-M3` on minimax); a Go fix can still be reviewed on MiniMax |
+| `LAZY_FIX_REVIEW_PROVIDER` | `minimax` | the review of the fix is its own call: `minimax`, `openrouter` or `opencode` — its key is the provider's own secret |
+| `LAZY_FIX_REVIEW_MODEL` | provider default | empty takes the provider's default (`MiniMax-M3` on minimax, `deepseek-v4.1-flash` on opencode); one key can cover fix and review |
 | `AGENTSMARKET_CLI_VERSION` | `0.34.0` | pin the CLI; the default is the version the review half pins, so the two halves run one CLI |
 
 One repository setting has to be on, or the pull request is refused by
