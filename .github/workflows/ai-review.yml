@@ -13,7 +13,8 @@
 #    move does.
 # 4. Ephemeral agent identity, no AGENTSMARKET_PRIVATE_KEY. `init` mints a
 #    throwaway key before any network call; only the provider's own key is
-#    needed — MINIMAX_API_KEY or OPENROUTER_API_KEY, whichever `provider:` names.
+#    needed — MINIMAX_API_KEY, OPENROUTER_API_KEY or OPENCODE_API_KEY,
+#    whichever `provider:` names.
 # 5. Cost is labelled notional — local mode charges nothing, so bare, it reads
 #    as an invoice.
 #
@@ -62,21 +63,22 @@ on:
         type: string
       provider:
         description: >-
-          'minimax or openrouter. The caller must give that provider''s key as
-          a secret: MINIMAX_API_KEY for minimax, OPENROUTER_API_KEY for
-          openrouter. Default minimax, so a caller that says nothing reviews on
-          the reference provider. A missing key fails the step with the name of
-          the secret, before a pipeline run is spent.'
+          'minimax, openrouter or opencode. The caller must give that
+          provider''s key as a secret: MINIMAX_API_KEY for minimax,
+          OPENROUTER_API_KEY for openrouter, OPENCODE_API_KEY for opencode.
+          Default minimax, so a caller that says nothing reviews on the
+          reference provider. A missing key fails the step with the name of the
+          secret, before a pipeline run is spent.'
         required: false
         type: string
         default: minimax
       model:
         description: >-
           'LLM model for both pipelines. Unset takes the default of the
-          provider: MiniMax-M3 on minimax, minimax/minimax-m3 on openrouter —
-          so a caller with only an OpenRouter key sets nothing. M3.1-Flash needs
-          pipeline-action >= v0.4.15 and the adapter effort fix; keep M3 until
-          that release is pinned.'
+          provider: MiniMax-M3 on minimax, minimax/minimax-m3 on openrouter,
+          deepseek-v4.1-flash on opencode — so a caller with one key sets
+          nothing. M3.1-Flash needs pipeline-action >= v0.4.15 and the adapter
+          effort fix; keep M3 until that release is pinned.'
         required: false
         type: string
       code_diff:
@@ -116,12 +118,14 @@ on:
         description: 'JSON list, one entry per pipeline: its slug, its status and its counts.'
         value: ${{ jobs.verdict.outputs.pipelines }}
     secrets:
-      # Both optional: which one is read is decided by `provider:`, and the
+      # All optional: which one is read is decided by `provider:`, and the
       # step that decides it fails with the name of the missing secret. A
       # repository that has only one provider's key is a valid caller.
       MINIMAX_API_KEY:
         required: false
       OPENROUTER_API_KEY:
+        required: false
+      OPENCODE_API_KEY:
         required: false
   pull_request:
     branches: [main]
@@ -306,6 +310,7 @@ jobs:
           MODEL: ${{ inputs.model }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
           set -euo pipefail
           # The model and the key are one decision: the action registers one
@@ -316,6 +321,7 @@ jobs:
             case "$PROVIDER" in
               minimax) MODEL=MiniMax-M3 ;;
               openrouter) MODEL=minimax/minimax-m3 ;;
+              opencode) MODEL=deepseek-v4.1-flash ;;
             esac
           fi
           # The python below reads the model from the environment; a plain
@@ -326,8 +332,9 @@ jobs:
           case "$PROVIDER" in
             minimax) KEY=$MINIMAX_API_KEY ;;
             openrouter) KEY=$OPENROUTER_API_KEY ;;
+            opencode) KEY=$OPENCODE_API_KEY ;;
             *)
-              echo "::error::the provider '$PROVIDER' is not one of minimax, openrouter — it decides which key is read"
+              echo "::error::the provider '$PROVIDER' is not one of minimax, openrouter, opencode — it decides which key is read"
               exit 1
               ;;
           esac
@@ -397,6 +404,7 @@ jobs:
           # step above already failed a run whose provider has no key.
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           INPUT_SEVERITY_THRESHOLD: ${{ matrix.pipeline.severity }}
         with:
           provider: ${{ steps.diff.outputs.provider }}
@@ -430,6 +438,7 @@ jobs:
           # step above already failed a run whose provider has no key.
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           INPUT_SEVERITY_THRESHOLD: ${{ matrix.pipeline.severity }}
         with:
           provider: ${{ steps.diff.outputs.provider }}
