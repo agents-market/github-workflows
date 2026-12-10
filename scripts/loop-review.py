@@ -138,9 +138,26 @@ def model_config(model: str, keys: dict, path: Path) -> dict:
         # what makes it resolvable.
         model_name = model.split('/', 1)[1]
         provider.setdefault('models', {}).setdefault(model_name, {'name': model_name})
+    elif provider_name == 'opencode-go':
+        key = keys.get('OPENCODE_API_KEY', '')
+        if not key:
+            error('LAZY_REVIEW_MODEL asks for opencode-go; set the OPENCODE_API_KEY secret')
+            raise SystemExit(1)
+        # `opencode` is the CLI's own provider id and needs its sign-in, which
+        # a runner does not have. This is a second id over the same Go
+        # endpoint: the CLI reads the key from the config and never from the
+        # process environment, which the runtime keeps empty.
+        provider = providers.setdefault('opencode-go', {})
+        provider['npm'] = '@ai-sdk/openai-compatible'
+        provider['name'] = 'OpenCode Go'
+        options = provider.setdefault('options', {})
+        options['baseURL'] = 'https://opencode.ai/inference/go/openai/v1'
+        options['apiKey'] = key
+        model_name = model.split('/', 1)[1]
+        provider.setdefault('models', {}).setdefault(model_name, {'name': model_name})
     else:
         error(f'LAZY_REVIEW_MODEL names provider {provider_name!r}; this workflow '
-              'configures minimax and openrouter')
+              'configures minimax, openrouter and opencode-go')
         raise SystemExit(1)
 
     path.write_text(json.dumps(config, indent=2))

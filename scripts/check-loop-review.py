@@ -88,6 +88,23 @@ def main() -> int:
               answer is not None and answer['actions'][0]['action'] == 'create',
               str(answer))
 
+    @case('the Go gateway becomes a config provider, key included')
+    def _() -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'opencode.json'
+            config = loop_review.model_config(
+                'opencode-go/deepseek-v4.1-flash',
+                {'OPENCODE_API_KEY': 'go-key'},
+                path,
+            )
+        provider = config['provider']['opencode-go']
+        check('the Go gateway becomes a config provider, key included',
+              provider['npm'] == '@ai-sdk/openai-compatible'
+              and provider['options']['baseURL'].startswith('https://opencode.ai/inference/go/')
+              and provider['options']['apiKey'] == 'go-key'
+              and 'deepseek-v4.1-flash' in provider['models'],
+              json.dumps(provider))
+
     # --------------------------------------------------------- candidates
 
     @case('the candidates are the issues the review filed')
