@@ -35,10 +35,7 @@ jobs:
     name: Fix the finding
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    permissions:
-      contents: read
-      issues: read
-      pull-requests: read
+    permissions: {contents: read, issues: read, pull-requests: read}
     env:
       # The throwaway identity lives here, not in a self-hosted runner's HOME.
       XDG_CONFIG_HOME: ${{ github.workspace }}/../loop-config
