@@ -158,7 +158,7 @@ jobs:
     needs: verify
     if: needs.verify.result == 'success'
     permissions: {contents: read, actions: read, pull-requests: write, issues: write}  # the reusable review declares writes; a caller must grant them
-    uses: agents-market/github-workflows/.github/workflows/ai-review.yml@cef697f3c05e1085f68bc1b44d7524764c633a73
+    uses: agents-market/github-workflows/.github/workflows/ai-review.yml@36c6755e6fed269519b76cf2fb0e255cc8b1262f
     with:
       provider: ${{ vars.LAZY_FIX_REVIEW_PROVIDER || 'minimax' }}
       model: ${{ vars.LAZY_FIX_REVIEW_MODEL }}
@@ -166,6 +166,7 @@ jobs:
     secrets:
       MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
 
   publish:
     name: Open the draft pull request
@@ -233,10 +234,7 @@ jobs:
     needs: [fix, verify, review]
     if: ${{ !cancelled() && needs.verify.result == 'success' && needs.review.result != 'success' }}
     runs-on: ubuntu-latest
-    permissions:
-      issues: write
-      pull-requests: read
-      contents: write
+    permissions: {issues: write, pull-requests: read, contents: write}
     steps:
       - uses: actions/checkout@v4
       - name: Fetch the script
