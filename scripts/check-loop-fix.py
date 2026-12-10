@@ -645,6 +645,10 @@ paths:
               and 'Percent-encode it and let the caller decide.' in filed
               and 'It filed the decision as a proposal instead' in filed,
               done.stdout + done.stderr + filed)
+        check('  the proposal carries the label a triage can filter on',
+              'label create agentsmarket-proposal' in filed
+              and '--label agentsmarket-proposal' in filed,
+              filed)
 
     @case('a proposal with one option is not filed')
     def _(tmp: Path) -> None:

@@ -1376,6 +1376,8 @@ def comment_issue(body: str) -> None:
 
 
 # The proposal: the fields `loop#6` names, and the rule for calling it one.
+# The label is the proposal's half of the `agentsmarket-audit:` contract.
+PROPOSAL_LABEL = 'agentsmarket-proposal'
 PROPOSAL_FIELDS = ('problem', 'options', 'cost', 'risk',
                    'acceptance_criteria', 'what_kills_it')
 
@@ -1438,11 +1440,20 @@ def proposal_body(adr: dict, finding: dict) -> str:
 
 
 def file_proposal(repo: str, adr: dict, finding: dict) -> str:
-    """File the proposal as an issue, and return its URL."""
+    """File the proposal as an issue, and return its URL.
+
+    The label is how a proposal is found next to the findings, which carry
+    `agentsmarket-audit:*`: a title prefix is not a filter. `--force` makes
+    the label ours to create on a fresh repository, so the first proposal
+    does not fail on a label that does not exist yet.
+    """
     title = f"propose: {finding.get('title') or 'a change'}"
     body = proposal_body(adr, finding)
+    subprocess.run(['gh', 'label', 'create', PROPOSAL_LABEL, '--repo', repo,
+                    '--force'], check=True, capture_output=True)
     out = subprocess.check_output(['gh', 'issue', 'create', '--repo', repo,
-                                   '--title', title, '--body', body], text=True)
+                                   '--title', title, '--body', body,
+                                   '--label', PROPOSAL_LABEL], text=True)
     return out.strip()
 
 
