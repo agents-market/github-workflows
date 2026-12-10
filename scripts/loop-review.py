@@ -299,30 +299,96 @@ def write_summary(lines: list[str]) -> None:
 # ---------------------------------------------------------------- dispatch
 
 
-def open_fix_prs(repo: str) -> int:
-    """How many open pull requests the fix half already opened."""
+FIX_PR = re.compile(r'<!-- agentsmarket-fix-issue:(\d+) -->')
+REFUSAL = re.compile(r'<!-- agentsmarket-refusal: (.*?) -->', re.S)
+AUDIT_LABEL = 'agentsmarket-audit:'
+
+
+def open_fix_issues(repo: str) -> list[str]:
+    """The issues an open pull request of the fix half already closes."""
     out = subprocess.check_output([
         'gh', 'pr', 'list', '--repo', repo, '--state', 'open',
-        '--json', 'body', '--jq',
-        '[.[] | select(.body | contains("<!-- agentsmarket-fix-issue:"))] | length',
-    ], text=True).strip()
-    return int(out or 0)
+        '--json', 'body', '--jq', '.[].body',
+    ], text=True)
+    return [match.group(1) for match in FIX_PR.finditer(out)]
+
+
+def finding_issues(rows: list[dict]) -> list[str]:
+    """The finding numbers among the open issues, oldest first."""
+    findings = [
+        row for row in rows
+        if any(str(label.get('name') or '').startswith(AUDIT_LABEL)
+               for label in row.get('labels') or [])
+    ]
+    findings.sort(key=lambda row: row.get('createdAt') or '')
+    return [str(row['number']) for row in findings]
+
+
+def open_findings(repo: str) -> list[str]:
+    """The findings still open in the repository, oldest first."""
+    out = subprocess.check_output([
+        'gh', 'issue', 'list', '--repo', repo, '--state', 'open',
+        '--limit', '100', '--json', 'number,labels,createdAt',
+    ], text=True)
+    return finding_issues(json.loads(out or '[]'))
+
+
+def refusal_reasons(text: str) -> list[str]:
+    """The refusal reasons the loop left among the comments."""
+    return [match.group(1).strip() for match in REFUSAL.finditer(text)]
+
+
+def answerable(reasons: list[str]) -> bool:
+    """Is there a fix attempt this finding has not had?
+
+    No refusal: nobody tried. One refusal the second attempt can answer: the
+    report job asks for the second attempt itself, so one refusal and no
+    request means the request failed — the review asks instead. Anything
+    else: the loop already had its say.
+    """
+    if not reasons:
+        return True
+    # The prefix is `retryable()` in loop-fix.py: the patch broke the suite.
+    return len(reasons) == 1 and reasons[0].startswith('the tests fail on the patch')
+
+
+def issue_refusals(repo: str, issue: str) -> list[str]:
+    out = subprocess.check_output([
+        'gh', 'issue', 'view', issue, '--repo', repo,
+        '--json', 'comments', '--jq', '.comments[].body',
+    ], text=True)
+    return refusal_reasons(out)
 
 
 def dispatch() -> int:
-    """Dispatch the fix half for the issues the review filed."""
+    """Dispatch the fix half for the review's issues and the ones still waiting."""
     text = REVIEW_FILE.read_text(errors='replace') if REVIEW_FILE.exists() else ''
     answer = last_answer(strip_ansi(text))
     candidates = candidates_from(answer)
+    repo = os.environ['REPO']
     ceiling = int(os.environ.get('MAX_OPEN_PRS') or 0)
     if ceiling > 0:
-        room = headroom(ceiling, open_fix_prs(os.environ['REPO']))
+        open_prs = set(open_fix_issues(repo))
+        room = headroom(ceiling, len(open_prs))
+        # A finding whose draft is open is not dispatched: the fix half reads
+        # a workflow_dispatch as the operator asking for a replacement, so it
+        # would spend a model call rewriting a draft a human is reading.
+        candidates = [number for number in candidates if number not in open_prs]
         if len(candidates) > room:
             print(f'::notice::{len(candidates)} findings to fix, {room} under the '
                   f'ceiling of {ceiling}', file=sys.stderr)
         candidates = candidates[:room]
+        # The findings that lost the race for the room are not dropped: the
+        # next run with room dispatches them, oldest first.
+        if len(candidates) < room:
+            for number in open_findings(repo):
+                if len(candidates) >= room:
+                    break
+                if number in candidates or number in open_prs:
+                    continue
+                if answerable(issue_refusals(repo, number)):
+                    candidates.append(number)
     NEW_ISSUES_FILE.write_text(''.join(f'{number}\n' for number in candidates))
-    repo = os.environ['REPO']
     for number in candidates:
         print(f'dispatching the fix for #{number}')
         subprocess.run(['gh', 'workflow', 'run', 'ai-issue-fix.yml',
