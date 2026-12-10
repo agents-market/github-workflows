@@ -118,7 +118,6 @@ jobs:
       actions: read
     outputs:
       reason: ${{ steps.gate.outputs.reason }}
-      # The proposal, when the policy asked for one: the report job files it.
       proposal: ${{ steps.gate.outputs.proposal }}
     steps:
       - uses: actions/checkout@v4
@@ -212,7 +211,8 @@ jobs:
   report:
     name: Report a refused patch
     needs: [fix, verify]
-    if: needs.fix.outputs.skipped != 'true' && (needs.fix.outputs.pr_ready != 'true' || needs.verify.result == 'failure')
+    # A job that needs a failed job is skipped unless the condition says otherwise; `always()` would write on the issue of a cancelled run too.
+    if: ${{ !cancelled() && needs.fix.outputs.skipped != 'true' && (needs.fix.outputs.pr_ready != 'true' || needs.verify.result == 'failure') }}
     runs-on: ubuntu-latest
     # The issue is written and nothing else is; the pull requests are read, because the comment names the draft that is already open.
     permissions: {issues: write, pull-requests: read}
@@ -231,7 +231,7 @@ jobs:
   report-review-failure:
     name: Report a failed review
     needs: [fix, verify, review]
-    if: needs.verify.result == 'success' && needs.review.result != 'success'
+    if: ${{ !cancelled() && needs.verify.result == 'success' && needs.review.result != 'success' }}
     runs-on: ubuntu-latest
     permissions:
       issues: write
