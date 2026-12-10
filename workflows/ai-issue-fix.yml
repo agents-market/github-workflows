@@ -60,11 +60,20 @@ jobs:
           persist-credentials: false
       - name: Fetch the script
         run: curl -fsSL "https://raw.githubusercontent.com/agents-market/github-workflows/${LOOP_GATE_REF}/scripts/loop-fix.py" -o "$RUNNER_TEMP/loop-fix.py" && python3 -m py_compile "$RUNNER_TEMP/loop-fix.py"
+      - name: Read the finding
+        id: finding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSOCIATION: ${{ github.event.issue.author_association }}
+          AUTHOR: ${{ github.event.issue.user.login }}
+        run: python3 "$RUNNER_TEMP/loop-fix.py" finding
       - name: Read the loop policy
         id: policy
         env:
           DISPATCH_AUTO_MERGE: ${{ inputs.auto_merge }}
           VAR_AUTO_MERGE: ${{ vars.LAZY_FIX_AUTO_MERGE }}
+          # The path picks the rung: the last matching `paths:` rule wins.
+          FINDING_PATH: ${{ steps.finding.outputs.path }}
         run: python3 "$RUNNER_TEMP/loop-fix.py" policy
       - uses: actions/setup-node@v4
         with:
@@ -74,13 +83,6 @@ jobs:
         run: |
           python3 "$RUNNER_TEMP/loop-fix.py" setup
           python3 "$RUNNER_TEMP/loop-fix.py" install
-      - name: Read the finding
-        id: finding
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ASSOCIATION: ${{ github.event.issue.author_association }}
-          AUTHOR: ${{ github.event.issue.user.login }}
-        run: python3 "$RUNNER_TEMP/loop-fix.py" finding
       - name: Check the ceiling and the existing fix
         id: ceiling
         if: steps.finding.outputs.skip != 'true'
@@ -212,9 +214,7 @@ jobs:
     if: needs.fix.outputs.skipped != 'true' && (needs.fix.outputs.pr_ready != 'true' || needs.verify.result == 'failure')
     runs-on: ubuntu-latest
     # The issue is written and nothing else is; the pull requests are read, because the comment names the draft that is already open.
-    permissions:
-      issues: write
-      pull-requests: read
+    permissions: {issues: write, pull-requests: read}
     steps:
       - name: Fetch the script
         run: curl -fsSL "https://raw.githubusercontent.com/agents-market/github-workflows/${LOOP_GATE_REF}/scripts/loop-fix.py" -o "$RUNNER_TEMP/loop-fix.py" && python3 -m py_compile "$RUNNER_TEMP/loop-fix.py"

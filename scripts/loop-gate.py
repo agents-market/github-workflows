@@ -112,6 +112,14 @@ receipt = {
     'gate': {'result': 'fail', 'reason': None,
              'red': {'exit': None, 'class': None}, 'green': {'exit': None}},
     'policy': {'min_confidence': MIN_CONFIDENCE, 'test_failure': TEST_FAILURE},
+    # Which rung the finding's path was under, and the rule that chose it.
+    # The gate does not act on it; the receipt is how a run is read, and the
+    # reader is entitled to know why it merged — or did not.
+    'autonomy': {
+        'rung': os.environ.get('AUTONOMY') or 'patch',
+        'rule': os.environ.get('PATH_RULE') or '',
+        'paths_sha': os.environ.get('PATH_POLICY_SHA') or '',
+    },
     'run': {
         'repository': os.environ.get('GITHUB_REPOSITORY'),
         'run_id': os.environ.get('GITHUB_RUN_ID'),
