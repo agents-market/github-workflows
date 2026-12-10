@@ -336,7 +336,7 @@ paths:
 
     @case('a reserved rung is refused, not read as patch')
     def _(tmp: Path) -> None:
-        for rung in ('canary', 'propose'):
+        for rung in ('canary',):
             root = tmp / rung
             root.mkdir()
             policy_file(root, f'autonomy: {rung}\n')
@@ -346,6 +346,21 @@ paths:
             except SystemExit:
                 raised = True
             check(f'  {rung} is refused until its machinery exists', raised)
+
+    @case('the propose rung is a rung, and it never merges')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        root.mkdir()
+        policy_file(root, 'autonomy: propose\n')
+        os.environ['DISPATCH_AUTO_MERGE'] = 'true'
+        try:
+            out = loop_fix.policy(root=root)
+        finally:
+            os.environ.pop('DISPATCH_AUTO_MERGE', None)
+        check('the propose rung is a rung, and it never merges',
+              out['autonomy'] == 'propose', str(out))
+        check('  the request travels, and the publish step refuses it',
+              out['auto_merge'] == 'true', out['auto_merge'])
 
     @case('the manifest carries the rung, the rule and the policy hash')
     def _(tmp: Path) -> None:
@@ -586,6 +601,51 @@ paths:
               'the tests fail on the patch' in with_draft
               and 'the tests fail on the patch' in without
               and run in with_draft and run in without)
+
+    @case('a proposal is filed as an issue, and the finding is told about it')
+    def _(tmp: Path) -> None:
+        env, repo, log = publish_fixture(tmp, 'autonomy: propose\n', REVIEW_PASSED)
+        adr = {
+            'problem': 'The slug keeps punctuation.',
+            'options': ['Strip every character that is not a letter.',
+                        'Percent-encode it and let the caller decide.'],
+            'cost': 'One edit, and every caller of the slug.',
+            'risk': 'The slugs that exist today change.',
+            'acceptance_criteria': ['slugify("a!") is "a"'],
+            'what_kills_it': 'A caller that needs the punctuation back.',
+        }
+        env['PROPOSAL'] = json.dumps({'adr': adr,
+                                      'finding': {'title': 'The slug keeps punctuation'}})
+        env['REASON'] = 'the finding is not mechanically fixable'
+        done = subprocess.run([sys.executable, str(FIX), 'explain'], env=env,
+                              capture_output=True, text=True, cwd=repo)
+        filed = log.read_text() if log.is_file() else ''
+        check('a proposal is filed as an issue, and the finding is told about it',
+              done.returncode == 0 and 'issue create' in filed
+              and 'propose: The slug keeps punctuation' in filed
+              and 'Percent-encode it and let the caller decide.' in filed
+              and 'It filed the decision as a proposal instead' in filed,
+              done.stdout + done.stderr + filed)
+
+    @case('a proposal with one option is not filed')
+    def _(tmp: Path) -> None:
+        env, repo, log = publish_fixture(tmp, 'autonomy: propose\n', REVIEW_PASSED)
+        adr = {
+            'problem': 'The slug keeps punctuation.',
+            'options': ['Strip every character that is not a letter.'],
+            'cost': 'One edit.', 'risk': 'The slugs change.',
+            'acceptance_criteria': ['slugify("a!") is "a"'],
+            'what_kills_it': 'A caller that needs the punctuation back.',
+        }
+        env['PROPOSAL'] = json.dumps({'adr': adr, 'finding': {'title': 'The slug'}})
+        env['REASON'] = 'the finding is not mechanically fixable'
+        done = subprocess.run([sys.executable, str(FIX), 'explain'], env=env,
+                              capture_output=True, text=True, cwd=repo)
+        filed = log.read_text() if log.is_file() else ''
+        check('a proposal with one option is not filed',
+              done.returncode == 0 and 'issue create' not in filed
+              and 'The loop tried to fix this finding and stopped' in filed,
+              done.stdout + done.stderr + filed)
 
     @case('the fixer is asked twice and never more')
     def _(tmp: Path) -> None:

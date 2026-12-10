@@ -18,7 +18,7 @@ concurrency:
 
 env:
   AGENTSMARKET_CLI_VERSION: ${{ vars.AGENTSMARKET_CLI_VERSION || '0.34.0' }}
-  LAZY_FIX_VERSION: '0.1.4'
+  LAZY_FIX_VERSION: '0.1.5'
   LOOP_GATE_REF: latest
   PROVIDER: ${{ vars.LAZY_FIX_PROVIDER || 'minimax' }}
   MODEL: ${{ vars.LAZY_FIX_MODEL || 'MiniMax-M3' }}
@@ -118,6 +118,8 @@ jobs:
       actions: read
     outputs:
       reason: ${{ steps.gate.outputs.reason }}
+      # The proposal, when the policy asked for one: the report job files it.
+      proposal: ${{ steps.gate.outputs.proposal }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -223,6 +225,7 @@ jobs:
           REPO: ${{ github.repository }}
           ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
           REASON: ${{ needs.verify.outputs.reason || needs.fix.outputs.reason }}
+          PROPOSAL: ${{ needs.verify.outputs.proposal }}
         run: python3 "$RUNNER_TEMP/loop-fix.py" explain
 
   report-review-failure:
