@@ -18,7 +18,7 @@ concurrency:
 
 env:
   AGENTSMARKET_CLI_VERSION: ${{ vars.AGENTSMARKET_CLI_VERSION || '0.34.0' }}
-  LAZY_FIX_VERSION: '0.1.5'
+  LAZY_FIX_VERSION: '0.1.6'
   LOOP_GATE_REF: latest
   PROVIDER: ${{ vars.LAZY_FIX_PROVIDER || 'minimax' }}
   MODEL: ${{ vars.LAZY_FIX_MODEL || 'MiniMax-M3' }}
