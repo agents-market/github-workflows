@@ -351,6 +351,10 @@ or `build` in `gate.red.class`, so a reviewer can see what the red actually was.
 marks a file manual keeps it a draft even when `auto_merge: true` is sent, and
 the run says which rule refused.
 
+The `auto_merge` output carries the request, not the decision. The rung in the
+receipt decides whether a merge happens, and the publish step — which reads
+that receipt — is where the rule is named.
+
 ## Writing it
 
 `lazy-init` produces the file in two runs:

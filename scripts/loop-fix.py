@@ -354,11 +354,11 @@ def auto_merge(dispatch: str, variable: str, autonomy: str) -> str:
     """The merge rung: a dispatch input wins, then the policy, then the
     variable that predates the file.
 
-    `manual` is the exception: it is a floor under the whole ladder, so even
-    an explicit `auto_merge: true` on a dispatch does not merge that path.
+    `manual` is not decided here. The floor belongs to the rule that set
+    it, and only the publish step knows which rule that was: it reads the
+    receipt. So a request to merge travels on, and the refusal is said
+    where the rule can be named.
     """
-    if autonomy == 'manual':
-        return ''
     asked = (dispatch or '').lower() == 'true' or (variable or '').lower() == 'true'
     return 'true' if asked or autonomy in ('merge', 'release') else ''
 
@@ -1354,16 +1354,21 @@ def publish() -> int:
     # The `merge` rung of the ladder: a repository that does not allow
     # auto-merge is a configuration, not a failure.
     if os.environ.get('AUTO_MERGE') == 'true' and OPENED_URL:
-        manifest = json.loads((verified / 'verify.json').read_text())
-        if manifest.get('autonomy') == 'manual':
+        # The rung and the rule that chose it are in the receipt, which the
+        # gate wrote before the review ran. They are not read from the
+        # policy file here: this job does not have it, and a file read
+        # twice is two answers to one question.
+        autonomy = receipt.get('autonomy') or {}
+        if autonomy.get('rung') == 'manual':
             # The floor: a `manual` path rule outranks even an explicit
             # `auto_merge: true` on the dispatch. Say which rule, because
             # the reader asked for a merge and did not get one.
-            rule = manifest.get('path_rule') or 'a `manual` path rule'
-            error(f'auto_merge is on, but {rule!r} marks this path manual: no merge')
+            rule = autonomy.get('rule') or ''
+            marked = f'`{rule}`' if rule else 'the policy'
+            error(f'auto_merge is on, but {marked} marks this path manual: no merge')
             comment_issue(
                 'The patch is ready and `auto_merge` is on, but it was not merged: '
-                f'`{rule}` in `.agentsmarket/loop.yaml` marks this path `manual`. '
+                f'{marked} in `.agentsmarket/loop.yaml` marks this path `manual`. '
                 f'The draft waits for a human: {OPENED_URL}')
         else:
             os.environ['PR'] = OPENED_URL
