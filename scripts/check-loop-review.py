@@ -141,6 +141,36 @@ def main() -> int:
         check('  a ceiling of zero means no ceiling',
               loop_review.headroom(0, 0) == 0)
 
+    @case('the policy file sets the finding and PR ceilings')
+    def _() -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'loop.yaml'
+            path.write_text(
+                'version: 2\n'
+                'limits:\n'
+                '  max_open_prs: 2\n'
+                '  max_issues_per_run: 1\n'
+            )
+            old = loop_review.POLICY_FILE
+            loop_review.POLICY_FILE = path
+            try:
+                limits = loop_review.review_limits()
+            finally:
+                loop_review.POLICY_FILE = old
+        check('the policy file sets the finding and PR ceilings',
+              limits == {'max_open_prs': 2, 'max_issues_per_run': 1}, str(limits))
+        env = {
+            'SCOPE': '', 'DEFAULT_SCOPE': 'HEAD .', 'ADAPTER': 'auto',
+            'MODEL': '', 'MIN_SEVERITY': '', 'DEFAULT_MIN_SEVERITY': 'should_fix',
+            'DRY_RUN': 'true', 'GITHUB_REPOSITORY': 'o/r',
+            'GITHUB_SERVER_URL': 'https://github.com', 'GITHUB_RUN_ID': '1',
+        }
+        check('  one finding becomes one issue',
+              loop_review.build_inputs(env, 1)['max_findings'] == 1,
+              str(loop_review.build_inputs(env, 1)))
+        check('  zero means the schema maximum',
+              loop_review.build_inputs(env, 0)['max_findings'] == 50)
+
     # ----------------------------------------------------------- dispatch
 
     @case('the waiting findings fill the room, a draft or an answered refusal does not')
