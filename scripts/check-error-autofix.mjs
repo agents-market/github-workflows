@@ -902,10 +902,24 @@ const PUBLISH_ENV = {
 //     server merge the declared defaults, and the Action has to as well.
 {
   const dir = join(HERE, '..', 'pipelines');
+  // `lazy-init` is the one pipeline that runs on the reader's own agent:
+  // there is no provider key to choose, so the provider-input contract below
+  // does not apply. The checks that replace it still fail on the old spec —
+  // it had a provider input and no agent stage.
+  const AGENT_PIPELINES = new Set(['lazy-init']);
   for (const slug of readdirSync(dir)) {
     const file = join(dir, slug, 'pipeline.yaml');
     if (!existsSync(file)) continue;
     const spec = YAML.parse(readFileSync(file, 'utf8'));
+    if (AGENT_PIPELINES.has(slug)) {
+      const stages = spec.stages ?? [];
+      const agentStages = stages.filter((s) => String(s.uses ?? '').startsWith('tool:agent_cli'));
+      check(`${slug} runs every stage on the reader's agent`, agentStages.length === stages.length,
+        `${agentStages.length} of ${stages.length}`);
+      check(`${slug} declares the adapter input`, Boolean(spec.inputs?.adapter));
+      check(`${slug} does not declare a provider input`, !spec.inputs?.provider);
+      continue;
+    }
     const decl = spec.inputs?.provider;
     check(`${slug} declares a provider input`, Boolean(decl));
     check(`${slug} gives the provider input a default`, decl?.default === 'minimax', String(decl?.default));
