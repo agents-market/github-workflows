@@ -82,9 +82,11 @@ asked for it — the concurrency group is the issue — and it does not ask for 
 third: the refusal is on the issue, and a refusal that is already there means
 this run was the second attempt.
 
-Only a refusal a second attempt can answer is retried. A stale finding, a
-path a human decides, a test that guards nothing: those need a decision, and
-a second attempt would repeat the first.
+Only a refusal a second attempt can answer is retried. A patch that broke the
+suite: the second attempt is told which test broke. A test that was green on
+the old code: the second attempt is told the test proved nothing and has to
+write one that fails before the fix. A stale finding and a path a human
+decides need a decision, and a second attempt would repeat the first.
 
 ### The queue under the ceiling
 
@@ -424,14 +426,15 @@ that receipt — is where the rule is named.
 
 ## Writing it
 
-`lazy-init` produces the file in two runs:
+`lazy-init` produces the file in two runs. It runs on your own agent CLI — the
+one you already pay for — and the agent reads the repository itself:
 
 ```bash
-# 1. ask: returns 0–8 questions the snapshot cannot answer
+# 1. ask: returns 0–8 questions the code cannot answer
 agentsmarket pipeline call lazy-init --local \
   --inputs /tmp/loop-interview.json
 
-# 2. apply: the snapshot plus the answers, returns the policy object
+# 2. apply: the repository plus the answers, returns the policy object
 agentsmarket pipeline call lazy-init --local \
   --inputs /tmp/loop-apply.json
 ```

@@ -522,15 +522,26 @@ def previous_refusal() -> str:
         return ''
 
 
+# The refusals a second attempt can answer. The patch broke the suite: the
+# second attempt is told which test broke and can answer it. The test guarded
+# nothing: the second attempt can write a test that fails before the fix.
+RETRYABLE_REFUSALS = (
+    'the tests fail on the patch',
+    'the test passes on the old code too',
+)
+
+
 def retryable(reason: str) -> bool:
     """Is this refusal one a second attempt can answer?
 
     The patch broke the suite: the second attempt is told which test broke
-    and can answer it. A refusal that needs a decision — a stale finding, a
-    path a human decides, a test that guards nothing — is not retried: the
-    second attempt would repeat it and cost a call for nothing.
+    and can answer it. The test guarded nothing: the second attempt is told
+    the test was green on the old code and can write one that is red. A
+    refusal that needs a decision — a stale finding, a path a human decides —
+    is not retried: the second attempt would repeat it and cost a call for
+    nothing.
     """
-    return reason.startswith('the tests fail on the patch')
+    return reason.startswith(RETRYABLE_REFUSALS)
 
 
 def finding() -> int:
@@ -816,21 +827,33 @@ def build_inputs(root: Path, finding: dict, env: dict) -> dict:
     context = (env.get('REPO_CONTEXT') or '').strip()
     context = (context + '\n' if context else '') + (
         'Tests live under tests/ or match *.test.* / *.spec.*; a test placed anywhere else '
-        f'never runs. The caller runs: {env["TEST_COMMAND"]}.'
+        f'never runs. The caller runs: {env["TEST_COMMAND"]}. '
+        'The new test must FAIL on the code as it is now and pass on the fixed code: '
+        'a test the old code already passes guards nothing, and the caller throws the '
+        'patch away.'
     )
     if previous:
         # A second attempt that knows what the first one broke is worth more
         # than a second attempt that repeats it.
+        answer = ('Answer that: change the behaviour the finding is about and '
+                  'keep the suite green.\n'
+                  # The broken tests now travel with the attempt. A model that
+                  # reads them as intent calls the finding unreal and the
+                  # attempt is spent; the finding is the review's.
+                  'The tests the refusal names asserted the old behaviour: '
+                  'update them with the fix. A test that asserts the behaviour '
+                  'the finding changes is that old behaviour, not evidence '
+                  'that it is intended.\n')
+        if previous.startswith('the test passes on the old code too'):
+            # The gate refused the patch because its test was green on the old
+            # code: the test proved nothing. "Keep the suite green" here would
+            # repeat the mistake — the second attempt has to write a test that
+            # fails before the fix.
+            answer = ('Answer that: write a test that FAILS on the code as it is '
+                      'now and passes on the fixed code. A test the old code already '
+                      'passes guards nothing, and the patch is thrown away.\n')
         context = (f'The previous attempt was refused: {previous[:600]}\n'
-                   'Answer that: change the behaviour the finding is about and '
-                   'keep the suite green.\n'
-                   # The broken tests now travel with the attempt. A model that
-                   # reads them as intent calls the finding unreal and the
-                   # attempt is spent; the finding is the review's.
-                   'The tests the refusal names asserted the old behaviour: '
-                   'update them with the fix. A test that asserts the behaviour '
-                   'the finding changes is that old behaviour, not evidence '
-                   'that it is intended.\n' + context)
+                   + answer + context)
     return {
         'provider': env['PROVIDER'],
         'model': env['MODEL'],

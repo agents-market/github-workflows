@@ -778,6 +778,56 @@ paths:
               'issue comment 7' in called
               and 'agentsmarket-refusal' in called, called)
 
+    @case('a test that guards nothing asks for one more attempt')
+    def _(tmp: Path) -> None:
+        # The test was green on the old code: it proved nothing. A second
+        # attempt can write one that fails before the fix — this refusal is
+        # answerable, so the loop asks for it.
+        env, repo, log = publish_fixture(tmp, 'autonomy: patch\n', REVIEW_PASSED)
+        env['REASON'] = 'the test passes on the old code too — it guards nothing'
+        done = subprocess.run([sys.executable, str(FIX), 'explain'], env=env,
+                              capture_output=True, text=True, cwd=repo)
+        called = log.read_text() if log.is_file() else ''
+        check('a test that guards nothing asks for one more attempt',
+              done.returncode == 0
+              and 'workflow run ai-issue-fix.yml' in called
+              and 'issue_number=7' in called, done.stdout + done.stderr + called)
+
+    @case('the second attempt is told the test was green on the old code')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        (root / 'src').mkdir(parents=True)
+        (root / 'src' / 'a.ts').write_text('export const a = 1;\n')
+        previous = tmp / 'previous.txt'
+        previous.write_text('the test passes on the old code too — it guards nothing\n')
+        saved, loop_fix.PREVIOUS_FILE = loop_fix.PREVIOUS_FILE, previous
+        try:
+            env = {'PROVIDER': 'minimax', 'MODEL': 'MiniMax-M3',
+                   'TEST_COMMAND': 'npm test', 'REQUIRE_TEST': 'true',
+                   'REPO_CONTEXT': ''}
+            finding = {'id': 'f' * 12, 'path': 'src/a.ts', 'severity': 'must_fix',
+                       'title': 't'}
+            context = loop_fix.build_inputs(root, finding, env)['repo_context']
+        finally:
+            loop_fix.PREVIOUS_FILE = saved
+        check('the second attempt is told the test was green on the old code',
+              'the test passes on the old code too' in context
+              and 'FAILS on the code as it is now' in context, context)
+
+    @case('every attempt is told the test has to fail before the fix')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        (root / 'src').mkdir(parents=True)
+        (root / 'src' / 'a.ts').write_text('export const a = 1;\n')
+        env = {'PROVIDER': 'minimax', 'MODEL': 'MiniMax-M3',
+               'TEST_COMMAND': 'npm test', 'REQUIRE_TEST': 'true',
+               'REPO_CONTEXT': ''}
+        finding = {'id': 'f' * 12, 'path': 'src/a.ts', 'severity': 'must_fix',
+                   'title': 't'}
+        context = loop_fix.build_inputs(root, finding, env)['repo_context']
+        check('every attempt is told the test has to fail before the fix',
+              'must FAIL on the code as it is now' in context, context)
+
     @case('a refusal that needs a decision does not ask for another attempt')
     def _(tmp: Path) -> None:
         env, repo, log = publish_fixture(tmp, 'autonomy: patch\n', REVIEW_PASSED)

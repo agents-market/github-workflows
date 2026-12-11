@@ -41,8 +41,8 @@ test is red before the patch and green after it. A human merges.
 - [`docs/loop-policy.md`](docs/loop-policy.md) — `.agentsmarket/loop.yaml`: the
   gate, the ceiling, the conventions, and how the ladder is written down.
 - [`pipelines/lazy-init`](pipelines/lazy-init/) — the pipeline that writes the
-  policy: an interview with the questions the files cannot answer, then the
-  file.
+  policy: an interview with the questions the code cannot answer, then the
+  file. It runs on your own agent CLI.
 - [`pipelines/lazy-fix`](pipelines/lazy-fix/) — one finding to one patch, with
   the test.
 
@@ -113,7 +113,7 @@ generated from that spec, and a `test.yaml` describing expected output.
 | [`test-generator`](pipelines/test-generator/) | source diff | 3 |
 | [`error-autofix`](pipelines/error-autofix/) | production error + the files it points at | 2 |
 | [`lazy-fix`](pipelines/lazy-fix/) | one review finding + the files it points at | 2 |
-| [`lazy-init`](pipelines/lazy-init/) | a curated repository snapshot | 2 (one per mode) |
+| [`lazy-init`](pipelines/lazy-init/) | the repository, read by your own agent | 2 (one per mode) |
 
 Published versions live in the [marketplace](https://agentsmarket.world); the
 publish workflow bumps them and writes them back into `pipeline.yaml`.
