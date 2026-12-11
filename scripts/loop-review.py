@@ -36,6 +36,9 @@ REVIEW_FILE = Path(os.environ.get('REVIEW_FILE')
                    or (Path(os.environ.get('RUNNER_TEMP', '/tmp')) / 'review.out'))
 NEW_ISSUES_FILE = Path(os.environ.get('NEW_ISSUES_FILE')
                        or (Path(os.environ.get('RUNNER_TEMP', '/tmp')) / 'new-issues.txt'))
+# The policy file is the source of truth for the limits; the variables are
+# the fallback for a repository that has not written one yet.
+POLICY_FILE = Path(os.environ.get('POLICY_FILE') or '.agentsmarket/loop.yaml')
 
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
 ISSUE_URL = re.compile(r'/issues/(\d+)$')
@@ -179,14 +182,80 @@ def model_config_step() -> int:
 # -------------------------------------------------------------------- run
 
 
-def build_inputs(env: dict) -> dict:
+def text_of(value) -> str:
+    """A policy value as a string; a boolean as `true`/`false`."""
+    if value is None:
+        return ''
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    return str(value).strip()
+
+
+def load_yaml(path: Path) -> dict:
+    """The policy file, or an empty mapping when there is none."""
+    if not path.is_file():
+        return {}
+    try:
+        import yaml
+    except ImportError:
+        # The runner image normally carries PyYAML; a self-hosted one may
+        # not, and a policy file that cannot be read is not a reason to run
+        # with the defaults nobody reviewed.
+        subprocess.run([sys.executable, '-m', 'pip', 'install', '--quiet', 'pyyaml'],
+                       check=True)
+        import yaml
+    doc = yaml.safe_load(path.read_text()) or {}
+    if not isinstance(doc, dict):
+        raise SystemExit(f'::error::{path} is not a mapping')
+    return doc
+
+
+def safe_int(value, name: str, default: int) -> int:
+    """An integer from the policy or the environment, or the default."""
+    if value in (None, ''):
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise SystemExit(f'::error::`{name}` must be an integer, got {value!r}')
+    if number < 0:
+        raise SystemExit(f'::error::`{name}` must not be negative')
+    return number
+
+
+def review_limits() -> dict:
+    """The review half's limits: the policy file first, the variables second.
+
+    `max_issues_per_run` is the pipeline's `max_findings`: one finding becomes
+    one issue, so the ceiling on findings is the ceiling on new issues. A
+    value of zero means the schema's maximum (50), not "unlimited".
+    """
+    doc = load_yaml(POLICY_FILE)
+    limits = doc.get('limits') or {}
+    return {
+        'max_open_prs': safe_int(
+            text_of(limits.get('max_open_prs')),
+            'limits.max_open_prs',
+            safe_int(os.environ.get('MAX_OPEN_PRS'), 'MAX_OPEN_PRS', 0),
+        ),
+        'max_issues_per_run': safe_int(
+            text_of(limits.get('max_issues_per_run')),
+            'limits.max_issues_per_run',
+            safe_int(os.environ.get('MAX_ISSUES_PER_RUN'), 'MAX_ISSUES_PER_RUN', 3),
+        ),
+    }
+
+
+def build_inputs(env: dict, max_issues: int = 3) -> dict:
     """The `lazy-review` inputs."""
     return {
         'scope': env['SCOPE'] or env['DEFAULT_SCOPE'],
         'adapter': env['ADAPTER'],
         'model': env['MODEL'],
         'min_severity': env['MIN_SEVERITY'] or env['DEFAULT_MIN_SEVERITY'],
-        'max_findings': 20,
+        # One finding becomes one issue; the policy's ceiling on new issues
+        # is the pipeline's ceiling on findings. Zero means the schema's max.
+        'max_findings': max_issues or 50,
         'dry_run': env['DRY_RUN'] == 'true',
         'repo': env['GITHUB_REPOSITORY'],
         'run_url': (f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}"
@@ -199,7 +268,10 @@ def run() -> int:
     env = dict(os.environ)
     env.setdefault('DEFAULT_SCOPE', 'HEAD .')
     env.setdefault('DEFAULT_MIN_SEVERITY', 'should_fix')
-    inputs = json.dumps(build_inputs(env))
+    limits = review_limits()
+    print(f"::notice::review limits: max_open_prs={limits['max_open_prs']}, "
+          f"max_issues_per_run={limits['max_issues_per_run']}")
+    inputs = json.dumps(build_inputs(env, limits['max_issues_per_run']))
     pipeline_path = os.environ.get('PIPELINE_PATH', '')
     for attempt in (1, 2):
         done = subprocess.run([
@@ -366,7 +438,7 @@ def dispatch() -> int:
     answer = last_answer(strip_ansi(text))
     candidates = candidates_from(answer)
     repo = os.environ['REPO']
-    ceiling = int(os.environ.get('MAX_OPEN_PRS') or 0)
+    ceiling = review_limits()['max_open_prs']
     if ceiling > 0:
         open_prs = set(open_fix_issues(repo))
         room = headroom(ceiling, len(open_prs))
