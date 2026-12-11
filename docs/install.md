@@ -63,9 +63,10 @@ agentsmarket pipeline call lazy-init --local --inputs /tmp/loop-interview.json
 agentsmarket pipeline call lazy-init --local --inputs /tmp/loop-apply.json
 ```
 
-`/tmp/loop-interview.json` is `{mode: "interview", repo_files: {path: contents}}`
-with a curated snapshot: manifests, lockfile, CI workflows, test config, README,
-a few test files. Ten to twenty small files.
+`/tmp/loop-interview.json` is `{mode: "interview", goal: "..."}` — the agent
+reads the repository itself, so there is no snapshot to assemble. It runs on
+your own agent CLI (the one you already pay for); the marketplace's servers
+cannot run it.
 
 Or copy the example in [`loop-policy.md`](loop-policy.md). The file wins over a
 repository variable; without the file the same settings come from
