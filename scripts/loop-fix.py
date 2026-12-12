@@ -352,7 +352,6 @@ def policy_values(doc: dict) -> dict:
         'test_failure': text_of(tests.get('failure')),
         'max_open_prs': text_of(limits.get('max_open_prs')),
         'repo_context': text_of(doc.get('conventions')),
-        'ci_workflow': text_of(doc.get('ci_workflow')),
         'autonomy': autonomy_value(doc.get('autonomy')),
         'path_rules': json.dumps(rules, sort_keys=True, separators=(',', ':')),
         'path_policy_sha': path_policy_sha(rules),
@@ -420,10 +419,6 @@ POLICY_DEFAULTS = {
     'test_failure': 'assertion',
     'max_open_prs': '',
     'repo_context': '',
-    # The workflow the draft asks CI to run. A pull request the bot opened
-    # gets no check of its own, and a repository whose workflow is named
-    # differently says so here.
-    'ci_workflow': 'quality-checks.yml',
     # The rung of the ladder. `patch` is the default and the only one that
     # is a patch; `manual`, `merge` and `release` change what happens after
     # the draft opens, and `paths:` may pick a different one per finding.
@@ -1614,9 +1609,6 @@ def publish() -> int:
     os.environ['TITLE'] = result['title']
     os.environ['BODY'] = result['body']
     open_pull_request()
-    # The check the branch protection requires does not start by itself on a
-    # pull request the bot opened: GitHub holds that run for approval.
-    dispatch_ci()
     # The `merge` rung of the ladder: a repository that does not allow
     # auto-merge is a configuration, not a failure.
     if os.environ.get('AUTO_MERGE') == 'true' and OPENED_URL:
@@ -1789,32 +1781,6 @@ def open_pull_request() -> int:
         subprocess.run(['gh', 'issue', 'comment', issue, '--repo', repo,
                         '--body', f'A draft fix is open for review: {url}'], check=True)
     return 0
-
-
-def dispatch_ci(workflow: str | None = None) -> None:
-    """Ask the repository's CI to run on the draft's branch.
-
-    A pull request opened by the workflow's token starts a `pull_request`
-    run that GitHub holds for approval (`action_required`), so the required
-    check never appears on the draft and the draft cannot be merged after
-    the human has read it. A dispatch is not held.
-
-    Best effort on purpose: a repository without the workflow, or with a
-    workflow that cannot be dispatched, still gets its draft. The notice is
-    what says the check has to be started by hand.
-    """
-    workflow = workflow or (resolved_policy().get('ci_workflow')
-                            or 'quality-checks.yml').strip()
-    branch = os.environ['BRANCH']
-    done = subprocess.run(
-        ['gh', 'workflow', 'run', workflow, '--repo', os.environ['REPO'],
-         '--ref', branch],
-        capture_output=True, text=True)
-    if done.returncode != 0:
-        notice(f'CI was not dispatched ({workflow}): {done.stderr.strip()[:200]}')
-        return
-    notice(f'CI dispatched on {branch}: {workflow}')
-    summary(f'CI dispatched: {workflow}')
 
 
 def summary(text: str) -> None:

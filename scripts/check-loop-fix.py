@@ -1428,44 +1428,6 @@ paths:
         check('  the same run without the rule reaches the merge',
               code == 0 and 'merge' in done, str(done))
 
-    @case('the draft asks the repository CI to run on its branch')
-    def _(tmp: Path) -> None:
-        env, repo, log = publish_fixture(tmp, '', REVIEW_PASSED)
-        saved_ws, saved_env = loop_fix.WORKSPACE, dict(os.environ)
-        try:
-            loop_fix.WORKSPACE = repo
-            os.environ.clear()
-            os.environ.update(env)
-            os.environ['BRANCH'] = 'agentsmarket/fix-abc'
-            loop_fix.dispatch_ci()
-        finally:
-            loop_fix.WORKSPACE = saved_ws
-            os.environ.clear()
-            os.environ.update(saved_env)
-        called = log.read_text() if log.is_file() else ''
-        check('the draft asks the repository CI to run on its branch',
-              'workflow run quality-checks.yml --repo o/r --ref agentsmarket/fix-abc'
-              in called, called)
-
-    @case('the policy names the CI workflow')
-    def _(tmp: Path) -> None:
-        env, repo, log = publish_fixture(tmp, 'ci_workflow: ci.yml\n', REVIEW_PASSED)
-        saved_ws, saved_env = loop_fix.WORKSPACE, dict(os.environ)
-        try:
-            loop_fix.WORKSPACE = repo
-            os.environ.clear()
-            os.environ.update(env)
-            os.environ['BRANCH'] = 'agentsmarket/fix-abc'
-            loop_fix.dispatch_ci()
-        finally:
-            loop_fix.WORKSPACE = saved_ws
-            os.environ.clear()
-            os.environ.update(saved_env)
-        called = log.read_text() if log.is_file() else ''
-        check('the policy names the CI workflow',
-              'workflow run ci.yml --repo o/r --ref agentsmarket/fix-abc' in called,
-              called)
-
     for name, fn in cases:
         with tempfile.TemporaryDirectory() as directory:
             try:
