@@ -732,6 +732,37 @@ paths:
               and 'asserted the old behaviour' in context,
               context)
 
+    @case('the refusal carries the error the test printed')
+    def _(tmp: Path) -> None:
+        receipt = tmp / 'last-failure.json'
+        receipt.write_text(json.dumps({
+            'reason': 'the tests fail on the patch: tests/a.test.ts > it fails',
+            'detail': 'stderr | tests/a.test.ts\n'
+                      'ReferenceError: logger is not defined\n'
+                      '    at tests/a.test.ts:169:14\n',
+        }))
+        saved, loop_fix.FAILURE_FILE = loop_fix.FAILURE_FILE, receipt
+        try:
+            reason = loop_fix.failure_reason()
+        finally:
+            loop_fix.FAILURE_FILE = saved
+        check('the refusal carries the error the test printed',
+              reason.startswith('the tests fail on the patch')
+              and 'ReferenceError: logger is not defined' in reason, reason)
+
+        receipt.write_text(json.dumps({
+            'reason': 'the tests fail on the patch: tests/a.test.ts > it fails',
+            'detail': 'no exception in this output\n',
+        }))
+        saved, loop_fix.FAILURE_FILE = loop_fix.FAILURE_FILE, receipt
+        try:
+            reason = loop_fix.failure_reason()
+        finally:
+            loop_fix.FAILURE_FILE = saved
+        check('  no error line leaves the reason alone',
+              reason == 'the tests fail on the patch: tests/a.test.ts > it fails',
+              reason)
+
     @case('the second attempt is shown the test the first one broke')
     def _(tmp: Path) -> None:
         root = tmp / 'repo'
