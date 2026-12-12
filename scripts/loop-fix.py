@@ -64,6 +64,11 @@ PREVIOUS_FILE = Path(os.environ.get('PREVIOUS_FILE') or '/tmp/previous-refusal.t
 
 # The refusal the loop writes on the issue, in a form the next run can read.
 REFUSAL_MARKER = re.compile(r'<!-- agentsmarket-refusal: (.*?) -->', re.S)
+# The one line of the runner's output a second attempt can act on: an
+# exception a test raised, by its class. Vitest prints `ReferenceError: …`,
+# pytest prints `E   AssertionError: …`; both end in `Error:` or `Exception:`.
+ERROR_LINE = re.compile(
+    r'^\s*(?:E\s+)?[A-Za-z_$][\w$]*(?:Error|Exception):\s*\S.*$', re.M)
 
 # The paths the gate reads and writes. The gate has its own defaults; these
 # are here so the two scripts agree when a check moves them.
@@ -840,10 +845,12 @@ def build_inputs(root: Path, finding: dict, env: dict) -> dict:
                   # The broken tests now travel with the attempt. A model that
                   # reads them as intent calls the finding unreal and the
                   # attempt is spent; the finding is the review's.
-                  'The tests the refusal names asserted the old behaviour: '
-                  'update them with the fix. A test that asserts the behaviour '
-                  'the finding changes is that old behaviour, not evidence '
-                  'that it is intended.\n')
+                  'A test the refusal names may have asserted the old '
+                  'behaviour: update it with the fix. A test that asserts the '
+                  'behaviour the finding changes is that old behaviour, not '
+                  'evidence that it is intended. If the refusal names a compile '
+                  'or reference error instead, the patch was at fault: fix the '
+                  'test without weakening what it checks.\n')
         if previous.startswith('the test passes on the old code too'):
             # The gate refused the patch because its test was green on the old
             # code: the test proved nothing. "Keep the suite green" here would
@@ -959,11 +966,25 @@ def has_answer(text: str) -> bool:
 
 
 def failure_reason() -> str:
-    """Why the gate said no, or the fallback the workflow used."""
+    """Why the gate said no, or the fallback the workflow used.
+
+    The refusal travels to the next attempt as text in the issue comment, so
+    it carries the one line of test output that says what broke. A reason
+    that names only the test sends the second attempt back to the same
+    mistake: the first one failed on `ReferenceError: logger is not defined`,
+    and the next one did not know it.
+    """
     try:
-        return json.loads(FAILURE_FILE.read_text())['reason']
+        receipt = json.loads(FAILURE_FILE.read_text())
+        reason = receipt['reason']
+        detail = str(receipt.get('detail') or '')
     except (OSError, ValueError, KeyError):
         return 'no usable patch after two attempts'
+    match = ERROR_LINE.search(detail)
+    if not match:
+        return reason
+    line = ' '.join(match.group(0).split())
+    return f'{reason} — {line[:240]}'
 
 
 def patch_manifest(finding: dict, root: Path | None = None) -> dict:
