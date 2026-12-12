@@ -464,6 +464,18 @@ paths:
         check('a finding without the required keys is refused',
               found is None and 'severity' in reason, reason)
 
+    @case('an old issue without the block is told why the fix did not start')
+    def _(tmp: Path) -> None:
+        body = loop_fix.skip_comment(loop_fix.NO_FINDING_BLOCK, [])
+        check('an old issue without the block is told why the fix did not start',
+              'no machine-readable finding block' in body
+              and loop_fix.SKIP_MARKER in body, body)
+        check('  the comment is written once',
+              loop_fix.skip_comment(loop_fix.NO_FINDING_BLOCK,
+                                    [{'body': body}]) == '')
+        check('  other skips are not commented',
+              loop_fix.skip_comment('not an agentsmarket-audit issue', []) == '')
+
     # ----------------------------------------------------------- ceiling
 
     @case('the ceiling stops the run')

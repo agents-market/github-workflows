@@ -465,6 +465,10 @@ def resolved_policy(root: Path | None = None) -> dict:
 # ---------------------------------------------------------------- finding
 
 FINDING_BLOCK = re.compile(r'<!-- agentsmarket-finding -->\s*~~~~json\n(.*?)\n~~~~', re.S)
+# The skip every old audit issue hits: the body predates the block, and the
+# owner has no way to tell a silent skip from a fix that ran and found nothing.
+NO_FINDING_BLOCK = 'the issue has no machine-readable finding block'
+SKIP_MARKER = '<!-- agentsmarket-skip: no-finding-block -->'
 
 
 def is_trusted(association: str, author: str) -> bool:
@@ -491,7 +495,7 @@ def read_finding(body: str, labels: list[str]) -> tuple[dict | None, str]:
         return None, 'not an agentsmarket-audit issue'
     raw = finding_block(body)
     if not raw:
-        return None, 'the issue has no machine-readable finding block'
+        return None, NO_FINDING_BLOCK
     # A block that is not JSON is a broken body writer, and the run says so
     # by failing on it rather than by skipping the issue: the writer is the
     # thing that has to be fixed, and a silent skip hides it.
@@ -504,6 +508,23 @@ def read_finding(body: str, labels: list[str]) -> tuple[dict | None, str]:
         if not finding.get(key):
             return None, f'the finding block has no {key}'
     return finding, audit[0]
+
+
+def skip_comment(label: str, comments: list[dict]) -> str:
+    """The comment an old issue gets, or '' when it needs none.
+
+    A skip is otherwise a green run with nothing on the issue: the owner
+    cannot tell it from a fix that ran and found nothing. One comment, once:
+    the marker is what keeps a second dispatch quiet.
+    """
+    if label != NO_FINDING_BLOCK:
+        return ''
+    if any(SKIP_MARKER in (comment.get('body') or '') for comment in comments):
+        return ''
+    return ('This issue was filed by an older audit and has no machine-readable '
+            'finding block, so the loop did not start a fix. Refile the finding '
+            'with the current audit, or add the block to the body, then dispatch '
+            f'the fix again.\n\n{SKIP_MARKER}')
 
 
 def last_refusal(comments: list[dict]) -> str:
@@ -571,6 +592,9 @@ def finding() -> int:
     found, label = read_finding(issue['body'] or '', labels)
     if found is None:
         notice(label)
+        body = skip_comment(label, issue.get('comments') or [])
+        if body:
+            comment_issue(body)
         emit_plain('skip', 'true')
         return 0
     # The policy step chooses the rung from this path and the fixer looks the
