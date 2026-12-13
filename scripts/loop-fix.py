@@ -138,6 +138,14 @@ def verified_dir() -> Path:
 # something a model reads.
 TEST_CAP = 120_000
 SOURCE_CAP = 200_000
+# Five files: the finding's file, its imports, and the test that proves the
+# fix. Three cut the imports off the moment a source had a test beside it.
+MAX_SOURCE_FILES = 5
+# What TypeScript writes for a module, and what it leaves out of an import.
+MODULE_SUFFIXES = ('.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs')
+TEST_FILE = re.compile(r'\.(test|spec)\.[cm]?[jt]sx?$')
+# A file the fixer never sends, even when a source imports it by name.
+SECRET_PATH = re.compile(r'(^|/)\.env|(^|/)[^/]*\.(pem|key|p12)$')
 
 # The names the gate's own scrub list does not cover, plus the ones it does.
 # The gate removes these from the environment it hands to the test, but the
@@ -348,6 +356,11 @@ def effective_autonomy(values: dict, path: str) -> tuple[str, str]:
     for item in json.loads(values.get('path_rules') or '[]'):
         if path and path_matches(item.get('when', ''), path):
             rung, rule = item.get('autonomy') or 'patch', item.get('when', '')
+    # A finding about a test cannot be proven by the test gate: the test the
+    # fix adds passes on the old code too. The loop proposes; a human decides.
+    # An explicit `paths:` rule still wins — it is the repository speaking.
+    if not rule and path and TEST_FILE.search(path):
+        return 'propose', ''
     return rung, rule
 
 
@@ -736,9 +749,14 @@ def collect_tests(root: Path, source: Path) -> list[tuple[int, Path]]:
     source_package = package_root(source, root)
     tests: list[tuple[int, Path]] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in {
-            '.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.agentsmarket',
-        }]
+        # A nested checkout or worktree (`release-wt`) carries the same files
+        # under a second path; walking it sends the same test twice and
+        # spends the cap on the copy.
+        dirnames[:] = [d for d in dirnames
+                       if d not in {
+                           '.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.agentsmarket',
+                       }
+                       and not (Path(dirpath) / d / '.git').exists()]
         for name in filenames:
             path = Path(dirpath) / name
             if not re.search(r'\.(test|spec)\.[cm]?[jt]sx?$', name):
@@ -784,7 +802,7 @@ def related_candidates(text: str, source: Path, root: Path) -> list[str]:
         candidate = match.group(0).strip('.,;:()')
         if candidate.startswith('/') or '..' in Path(candidate).parts:
             continue
-        if re.search(r'(^|/)\.env|(^|/)[^/]*\.(pem|key|p12)$', candidate):
+        if SECRET_PATH.search(candidate):
             continue
         path = resolve_candidate(candidate)
         if path is None:
@@ -798,6 +816,57 @@ def related_candidates(text: str, source: Path, root: Path) -> list[str]:
         if len(related) == 3:
             break
     return related
+
+
+def module_candidates(target: Path) -> list[Path]:
+    """The files an import specifier can name, best guess first.
+
+    TypeScript writes `./x.js` for `./x.ts` (NodeNext) and `./x` for the
+    same module. Both have to reach the source file, or a fix that needs the
+    neighbour is refused as "not fixable" while the neighbour exists.
+    """
+    if target.suffix in MODULE_SUFFIXES:
+        if target.suffix == '.js':
+            # `./x.js` is how NodeNext names a TypeScript module.
+            return [target.with_suffix(ext) for ext in ('.ts', '.tsx', '.mts', '.cts')] + [target]
+        return [target]
+    return ([target]
+            + [Path(f'{target}{ext}') for ext in MODULE_SUFFIXES]
+            + [target / f'index{ext}' for ext in MODULE_SUFFIXES])
+
+
+def resolve_import(spec: str, base: Path, root: Path) -> Path | None:
+    """The file an import names, when it is a relative or `~/` path in the tree.
+
+    `~/x` is the repository's alias for its root (and, in a monorepo, for the
+    package root); both are tried. A bare package name is not a file in this
+    checkout and is left to the model's knowledge of its API.
+    """
+    if spec.startswith('.'):
+        targets = [base / spec]
+    elif spec.startswith('~/'):
+        targets = []
+        for parent in [base, *base.parents]:
+            targets.append(parent / spec[2:])
+            if parent == root:
+                break
+    else:
+        return None
+    for target in targets:
+        for candidate in module_candidates(target):
+            resolved = candidate.resolve()
+            if SECRET_PATH.search(resolved.as_posix()):
+                continue
+            if root in resolved.parents and resolved.is_file():
+                return resolved
+    return None
+
+
+def imports_of(text: str) -> list[str]:
+    """The module specifiers an ESM file imports, in source order."""
+    # shortcut: ESM `from '...'` only, no `require`; upgrade when a CommonJS
+    # consumer asks for it.
+    return re.findall(r"""from\s+['"]([^'"]+)['"]""", text)
 
 
 def build_inputs(root: Path, finding: dict, env: dict) -> dict:
@@ -817,34 +886,24 @@ def build_inputs(root: Path, finding: dict, env: dict) -> dict:
         return body
 
     files = {rel: read(source, SOURCE_CAP)}
+    # The finding's file first, then the modules it imports. A finding can
+    # point at a test ("this behaviour is not asserted"): the file that has
+    # to change is then the module the test imports, and a fixer shown only
+    # the test cannot see the fault — it answers "not fixable" and the
+    # attempt is spent. The same is true of a source file that needs its
+    # neighbour. Imports go before the tests because the cap keeps the head.
+    for spec in imports_of(files[rel]):
+        imported = resolve_import(spec, source.parent, root)
+        if imported is None:
+            continue
+        imported_rel = imported.relative_to(root).as_posix()
+        if imported_rel not in files and imported.stat().st_size <= SOURCE_CAP:
+            files[imported_rel] = read(imported, SOURCE_CAP)
+
     for _, path in collect_tests(root, source)[:3]:
         test_rel = path.relative_to(root).as_posix()
         if test_rel not in files:
             files[test_rel] = read(path, TEST_CAP)
-
-    # A finding can point at a test: "this behaviour is not asserted". Then the
-    # file that has to change is the module the test imports, and a fixer shown
-    # only the test cannot see the fault — it answers "not fixable" and the
-    # attempt is spent. Follow the relative imports one hop.
-    # shortcut: ESM `from '...'` only, no `require`; upgrade when a CommonJS
-    # consumer asks for it.
-    for test_rel in list(files):
-        if not re.search(r'\.(test|spec)\.[cm]?[jt]sx?$', test_rel):
-            continue
-        base = (root / test_rel).parent
-        for spec in re.findall(r"from\s+['\"](\.[^'\"]+)['\"]", files[test_rel]):
-            target = (base / spec).resolve()
-            candidates = [target]
-            if target.suffix == '.js':
-                candidates = [target.with_suffix(ext)
-                              for ext in ('.ts', '.tsx', '.mts', '.cts')] + candidates
-            for path in candidates:
-                if root not in path.parents or not path.is_file():
-                    continue
-                imported_rel = path.relative_to(root).as_posix()
-                if imported_rel not in files and path.stat().st_size <= SOURCE_CAP:
-                    files[imported_rel] = read(path, SOURCE_CAP)
-                break
 
     text = ' '.join(str(finding.get(key) or '') for key in
                     ('title', 'what', 'problem', 'fix', 'if_skipped'))
@@ -903,10 +962,11 @@ def build_inputs(root: Path, finding: dict, env: dict) -> dict:
         'provider': env['PROVIDER'],
         'model': env['MODEL'],
         'finding': finding,
-        'source_files': files,
+        # The order is the priority: the pipeline keeps the first `max_files`.
+        'source_files': dict(list(files.items())[:MAX_SOURCE_FILES]),
         'repo_context': context[:4000],
         'require_test': (env.get('REQUIRE_TEST') or 'true') == 'true',
-        'max_files': 3,
+        'max_files': MAX_SOURCE_FILES,
         # What the policy wants for this path: a patch, or the proposal a
         # human decides on. The rung is the policy's answer, not the model's.
         'mode': env.get('MODE') or 'patch',

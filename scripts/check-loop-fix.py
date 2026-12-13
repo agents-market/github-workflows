@@ -598,6 +598,111 @@ paths:
         check('  the test itself is still sent',
               'tests/slug.test.ts' in inputs['source_files'])
 
+    @case('extensionless imports and the file first: the finding, then what it imports, then tests')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        (root / 'src' / 'utils').mkdir(parents=True)
+        (root / 'tests').mkdir()
+        (root / 'package.json').write_text('{"name": "x"}\n')
+        (root / 'src' / 'utils' / 'chain-registry.ts').write_text(
+            "import { config } from '../config/config';\n"
+            "import { client } from './viem-client';\n"
+            "export const registry = [config, client];\n")
+        (root / 'src' / 'config' / 'config.ts').parent.mkdir(parents=True)
+        (root / 'src' / 'config' / 'config.ts').write_text('export const config = 1;\n')
+        (root / 'src' / 'utils' / 'viem-client.ts').write_text('export const client = 2;\n')
+        (root / 'src' / 'utils' / 'chain-registry.test.ts').write_text(
+            "import { config } from '../config/config';\n"
+            "import { client } from './viem-client';\n"
+            "export const registry = [config, client];\n")
+        env = {'PROVIDER': 'minimax', 'MODEL': 'MiniMax-M3',
+               'TEST_COMMAND': 'npm test', 'REQUIRE_TEST': 'true', 'REPO_CONTEXT': ''}
+        finding = {'id': 'f' * 12, 'path': 'src/utils/chain-registry.test.ts',
+                   'severity': 'must_fix', 'title': 't'}
+        inputs = loop_fix.build_inputs(root, finding, env)
+        sent = list(inputs['source_files'])
+        check('extensionless imports and the file first: the finding, then what it imports, then tests',
+              sent[:3] == ['src/utils/chain-registry.test.ts',
+                           'src/config/config.ts',
+                           'src/utils/viem-client.ts'],
+              ', '.join(sent))
+        check('  the cap leaves room for the test too',
+              'src/utils/chain-registry.test.ts' in sent
+              and len(sent) <= loop_fix.MAX_SOURCE_FILES)
+
+    @case('a ~/ import resolves from the package root')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        (root / 'src').mkdir(parents=True)
+        (root / 'src' / 'handler.ts').write_text(
+            "import { address } from '~/utils/address';\nexport const handler = address;\n")
+        (root / 'utils').mkdir()
+        (root / 'utils' / 'address.ts').write_text('export const address = 1;\n')
+        env = {'PROVIDER': 'minimax', 'MODEL': 'MiniMax-M3',
+               'TEST_COMMAND': 'npm test', 'REQUIRE_TEST': 'true', 'REPO_CONTEXT': ''}
+        finding = {'id': 'f' * 12, 'path': 'src/handler.ts',
+                   'severity': 'must_fix', 'title': 't'}
+        inputs = loop_fix.build_inputs(root, finding, env)
+        check('a ~/ import resolves from the package root',
+              'utils/address.ts' in inputs['source_files'],
+              ', '.join(inputs['source_files']))
+
+    @case('a nested worktree does not send the same test twice')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        (root / 'src').mkdir(parents=True)
+        (root / 'tests').mkdir()
+        (root / 'package.json').write_text('{"name": "x"}\n')
+        (root / 'src' / 'widget.ts').write_text('export const widget = 1;\n')
+        (root / 'tests' / 'widget.test.ts').write_text('export const t = 1;\n')
+        copy = root / 'release-wt'
+        (copy / 'tests').mkdir(parents=True)
+        (copy / '.git').write_text('gitdir: /elsewhere\n')
+        (copy / 'tests' / 'widget.test.ts').write_text('export const t = 2;\n')
+        env = {'PROVIDER': 'minimax', 'MODEL': 'MiniMax-M3',
+               'TEST_COMMAND': 'npm test', 'REQUIRE_TEST': 'true', 'REPO_CONTEXT': ''}
+        finding = {'id': 'f' * 12, 'path': 'src/widget.ts',
+                   'severity': 'must_fix', 'title': 't'}
+        inputs = loop_fix.build_inputs(root, finding, env)
+        sent = list(inputs['source_files'])
+        check('a nested worktree does not send the same test twice',
+              'tests/widget.test.ts' in sent
+              and not any(path.startswith('release-wt/') for path in sent),
+              ', '.join(sent))
+
+    @case('a finding about a test is proposed, not patched')
+    def _(tmp: Path) -> None:
+        values = {'autonomy': 'patch', 'path_rules': '[]'}
+        rung, rule = loop_fix.effective_autonomy(values, 'tests/slug.test.ts')
+        check('a finding about a test is proposed, not patched',
+              (rung, rule) == ('propose', ''), f'{rung} {rule}')
+        explicit = {'autonomy': 'patch',
+                    'path_rules': json.dumps([{'when': 'tests/**', 'autonomy': 'patch'}])}
+        rung, rule = loop_fix.effective_autonomy(explicit, 'tests/slug.test.ts')
+        check('  an explicit path rule still wins',
+              (rung, rule) == ('patch', 'tests/**'), f'{rung} {rule}')
+
+    @case('an import never sends a .env or a key')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        (root / 'src').mkdir(parents=True)
+        (root / 'src' / 'a.ts').write_text(
+            "import { key } from '../.env';\nexport const a = key;\n")
+        (root / '.env').write_text('SECRET=1\n')
+        (root / 'src' / 'server.key').write_text('-----BEGIN-----\n')
+        (root / 'src' / 'b.ts').write_text(
+            "import { k } from './server.key';\nexport const b = k;\n")
+        env = {'PROVIDER': 'minimax', 'MODEL': 'MiniMax-M3',
+               'TEST_COMMAND': 'npm test', 'REQUIRE_TEST': 'true', 'REPO_CONTEXT': ''}
+        inputs = loop_fix.build_inputs(
+            root, {'id': 'f' * 12, 'path': 'src/a.ts', 'severity': 'must_fix', 'title': 't'}, env)
+        inputs_b = loop_fix.build_inputs(
+            root, {'id': 'f' * 12, 'path': 'src/b.ts', 'severity': 'must_fix', 'title': 't'}, env)
+        check('an import never sends a .env or a key',
+              not any(path.endswith('.env') or path.endswith('.key')
+                      for path in [*inputs['source_files'], *inputs_b['source_files']]),
+              ', '.join([*inputs['source_files'], *inputs_b['source_files']]))
+
     @case('a file that is too big is not sent')
     def _(tmp: Path) -> None:
         root = tmp / 'repo'
@@ -637,7 +742,7 @@ paths:
         check('the inputs carry the provider, the model and the context',
               inputs['provider'] == 'minimax' and inputs['model'] == 'MiniMax-M3'
               and inputs['require_test'] is False
-              and inputs['max_files'] == 3
+              and inputs['max_files'] == loop_fix.MAX_SOURCE_FILES
               and 'the conventions' in inputs['repo_context']
               and 'npm test' in inputs['repo_context'], str(inputs)[:200])
 
