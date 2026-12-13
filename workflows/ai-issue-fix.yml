@@ -155,7 +155,7 @@ jobs:
     needs: verify
     if: needs.verify.result == 'success'
     permissions: {contents: read, actions: read, pull-requests: write, issues: write}  # the reusable review declares writes; a caller must grant them
-    uses: agents-market/github-workflows/.github/workflows/ai-review.yml@36c6755e6fed269519b76cf2fb0e255cc8b1262f
+    uses: agents-market/github-workflows/.github/workflows/ai-review.yml@latest
     with:
       provider: ${{ vars.LAZY_FIX_REVIEW_PROVIDER || 'minimax' }}
       model: ${{ vars.LAZY_FIX_REVIEW_MODEL }}
