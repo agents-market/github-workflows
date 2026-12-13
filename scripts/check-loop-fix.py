@@ -614,6 +614,15 @@ paths:
             check('a file that is too big is not sent',
                   'larger than' in str(error), str(error))
 
+    @case('a payload too large for argv goes through --inputs-file')
+    def _(tmp: Path) -> None:
+        small = loop_fix.inputs_argv('{"a":1}')
+        check('a small payload keeps --inputs',
+              small == ['--inputs', '{"a":1}'], str(small))
+        big = loop_fix.inputs_argv('x' * (loop_fix.ARG_LIMIT + 1))
+        check('a large payload uses --inputs-file',
+              big == ['--inputs-file', str(loop_fix.INPUTS_FILE)], str(big))
+
     @case('the inputs carry the provider, the model and the context')
     def _(tmp: Path) -> None:
         root = tmp / 'repo'

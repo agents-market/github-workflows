@@ -53,6 +53,20 @@ from pathlib import Path
 # directory; the defaults are what the workflow gets.
 FINDING_FILE = Path(os.environ.get('FINDING_FILE') or '/tmp/finding.json')
 INPUTS_FILE = Path(os.environ.get('INPUTS_FILE') or '/tmp/lazy-fix-inputs.json')
+
+# Linux caps one argv string at 128 KB. Above that `--inputs <json>` dies with
+# `OSError: [Errno 7] Argument list too long`, which names neither the flag nor
+# the payload. `--inputs-file` is the way out; it is newer than the oldest CLI
+# a consumer may have pinned, so a small payload keeps the old spelling and an
+# old consumer keeps working.
+ARG_LIMIT = 120_000
+
+
+def inputs_argv(payload: str) -> list[str]:
+    """How to hand the payload to `agentsmarket pipeline call`."""
+    if len(payload.encode('utf-8')) > ARG_LIMIT:
+        return ['--inputs-file', str(INPUTS_FILE)]
+    return ['--inputs', payload]
 RESULT_FILE = Path(os.environ.get('RESULT_FILE') or '/tmp/result.json')
 CHANGED_FILE = Path(os.environ.get('CHANGED_FILE') or '/tmp/changed.txt')
 FAILURE_FILE = Path(os.environ.get('FAILURE_FILE') or '/tmp/last-failure.json')
@@ -946,7 +960,7 @@ def run_attempt(attempt: int, pipeline_path: str, runner_temp: Path) -> Path | N
         'agentsmarket', 'pipeline', 'call', 'lazy-fix', '--local',
         '--file', pipeline_path,
         '--no-color',
-        '--inputs', INPUTS_FILE.read_text(),
+        *inputs_argv(INPUTS_FILE.read_text()),
     ], capture_output=True, text=True)
     out.write_text(done.stdout)
     err.write_text(done.stderr)
