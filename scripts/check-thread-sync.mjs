@@ -436,6 +436,17 @@ const check = (name, ok, detail = '') => {
   check('the reusable workflow checks out at the sha the caller called', /ref: \$\{\{ job\.workflow_sha \}\}/.test(reusable), '');
   check('the reusable workflow does not check out the caller\'s repository',
     !/ref: \$\{\{ github\.workflow_ref/.test(reusable) && !/ref: \$\{\{ github\.workflow_sha/.test(reusable), '');
+
+  // The review workflow is called the same way, so it needs the same fetch.
+  // Its sync step reads the module from `thread-sync-src`; a checkout with no
+  // `path:` would put the file somewhere else and the step would warn that the
+  // module could not be loaded while the job stayed green.
+  check('the review workflow checks out this repository', /repository: agents-market\/github-workflows/.test(reference), '');
+  check('the review workflow checks out at the sha the caller called', /ref: \$\{\{ job\.workflow_sha \}\}/.test(reference), '');
+  const fetchPath = (reference.match(/name: Fetch the thread sync[\s\S]*?path: ([^\s]+)/) || [])[1];
+  check('the review workflow reads the module from the fetched checkout',
+    !!fetchPath && new RegExp(`GITHUB_WORKSPACE, '${fetchPath}', 'scripts', 'thread-sync\\.mjs'`).test(reference),
+    fetchPath || 'no fetch step');
 }
 
 // 13. The contract is written down, and the things it promises are in it.
