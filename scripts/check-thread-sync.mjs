@@ -306,6 +306,12 @@ const check = (name, ok, detail = '') => {
     check('the posted comment names the file and the line',
       calls.posted[0] && calls.posted[0].path === 'src/a.ts' && calls.posted[0].line === 10,
       JSON.stringify(calls.posted[0]));
+    // The REST route is `/pulls/{pull_number}/comments`. Octokit drops a
+    // parameter the route does not name, so `pull_request:` built
+    // `/pulls/undefined/comments` and every post returned 404 — a green run
+    // with no inline comments, and a warning per finding.
+    check('the posted comment names the pull request the way the API does',
+      calls.posted[0] && calls.posted[0].pull_number === 7, JSON.stringify(calls.posted[0]));
   }
 
   // Round 2: the same finding, on the same line. Nothing happens.
