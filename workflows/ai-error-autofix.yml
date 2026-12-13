@@ -49,6 +49,7 @@ on:
 # permissions it is given, so this file asks for exactly what it needs.
 permissions:
   contents: write
+  actions: read
   pull-requests: write
   issues: write
 

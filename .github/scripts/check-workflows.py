@@ -57,6 +57,32 @@ REPO_FLAG = re.compile(r"(--repo|-R)(\s|=)")
 # provide for nothing.
 SECRET_REF = re.compile(r"secrets\.([A-Za-z_][A-Za-z0-9_]*)")
 
+# A reusable workflow may not be granted more than the caller gives. Adding a
+# permission to the called workflow is therefore a breaking change for every
+# caller: GitHub ends the run in `startup_failure` before a job exists. The
+# published example is the file every adopter pastes, so it has to carry every
+# scope the called workflow asks for.
+REUSABLE_SELF = re.compile(
+    r"^agents-market/github-workflows/\.github/workflows/(?P<name>[^@]+)@"
+)
+
+
+def permission_map(value: object) -> dict[str, str]:
+    """`permissions:` as scope -> read|write; `read-all`/`write-all` as `*`."""
+    if isinstance(value, str):
+        if value == "read-all":
+            return {"*": "read"}
+        if value == "write-all":
+            return {"*": "write"}
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    return {
+        str(key): str(level).lower()
+        for key, level in value.items()
+        if str(level).lower() != "none"
+    }
+
 
 def check(path: pathlib.Path, spec: dict) -> list[str]:
     problems: list[str] = []
@@ -129,6 +155,36 @@ def check(path: pathlib.Path, spec: dict) -> list[str]:
         # 5. a `gh` call needs a repository, and a job that never checks the
         #    repository out has none to work in.
         steps = job.get("steps") or []
+
+        # A caller has to grant every scope the called reusable workflow
+        # declares. Only this repository's workflows can be read here; an
+        # external `uses:` is skipped. A reusable workflow is called at the
+        # job level, so the job's own `uses:` is checked with the steps'.
+        uses_list = [job.get("uses")] + [step.get("uses") for step in steps]
+        for uses in uses_list:
+            if not isinstance(uses, str):
+                continue
+            match = REUSABLE_SELF.match(uses)
+            if not match:
+                continue
+            called_path = pathlib.Path(".github/workflows") / match.group("name")
+            if not called_path.is_file():
+                continue
+            called = yaml.safe_load(called_path.read_text()) or {}
+            required = permission_map(called.get("permissions"))
+            granted = permission_map(job.get("permissions", spec.get("permissions")))
+            missing = [
+                f"`{scope}: {level}`"
+                for scope, level in required.items()
+                if scope not in granted and "*" not in granted
+            ]
+            if missing:
+                problems.append(
+                    f"{job_id}: `{uses}` asks for {', '.join(missing)}, and the caller "
+                    f"does not grant it — GitHub ends the run in `startup_failure` "
+                    f"with zero jobs"
+                )
+
         checked_out = any(
             str(step.get("uses", "")).startswith("actions/checkout") for step in steps
         )

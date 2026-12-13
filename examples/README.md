@@ -36,6 +36,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
   pull-requests: write
   issues: write
 
@@ -60,7 +61,9 @@ gh api repos/agents-market/github-workflows/git/ref/tags/latest --jq .object.sha
 
 The `permissions` block is not decoration. A reusable workflow can only narrow
 the permissions it is given, so a caller that does not grant `pull-requests:
-write` gets a review that runs and cannot post.
+write` gets a review that runs and cannot post. `actions: read` is what lets the
+called workflow read the `diff_artifact` a caller may pass; leave it in even if
+you never pass one.
 
 The two pipelines are installed at their current versions. To pin them, add
 `audit_version` and `style_version` under `with:` — one each, because the two

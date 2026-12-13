@@ -36,6 +36,9 @@ on:
 # the summary optional. Do not delete the line on your own.
 permissions:
   contents: read
+  # The reusable workflow reads the diff_artifact when a caller passes one;
+  # a called workflow may not exceed what the caller grants.
+  actions: read
   pull-requests: write
   issues: write
 
