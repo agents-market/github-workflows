@@ -174,7 +174,7 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
-      actions: read
+      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -197,6 +197,17 @@ jobs:
           # The review's verdict, as the review job declared it: the second gate decides here, before anything is pushed.
           REVIEW: ${{ toJSON(needs.review.outputs) }}
         run: python3 "$RUNNER_TEMP/loop-fix.py" publish
+      # A pull request opened with GITHUB_TOKEN does not trigger
+      # `pull_request`, so a repository whose merge gate is its own CI would
+      # wait for a human to press "re-run". The variable names that workflow
+      # (`ci.yml`); empty means the repository has no such gate.
+      - name: Start the repository's CI on the branch
+        if: vars.LAZY_FIX_CI_WORKFLOW != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW: ${{ vars.LAZY_FIX_CI_WORKFLOW }}
+          BRANCH: ${{ needs.fix.outputs.branch }}
+        run: gh workflow run "$WORKFLOW" --ref "$BRANCH"
       # The receipt the verdict patched. The verify job uploaded its copy before the review ran, so this is the one that carries the review block.
       - name: Keep the review receipt
         if: always()

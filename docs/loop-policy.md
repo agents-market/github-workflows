@@ -112,7 +112,9 @@ next review asks instead.
 
 The review is called explicitly: a pull request opened by `GITHUB_TOKEN` does
 not trigger the `pull_request` event, so a review that guards every other pull
-request would never run on that one.
+request would never run on that one. The repository's own CI is the same: set
+`LAZY_FIX_CI_WORKFLOW` to the workflow file (for a repository whose merge gate
+is `ci.yml`) and the publish job dispatches it on the fix branch.
 
 ## The review's verdict — the second gate
 
@@ -225,6 +227,7 @@ The optional variables, and what they do:
 | `LAZY_FIX_MAX_OPEN_PRS` | `3` | the ceiling on open fix pull requests, `0` = unlimited |
 | `LAZY_FIX_AUTO_MERGE` | unset | `true` lets an issue-triggered run enable auto-merge; a manual dispatch's `auto_merge` input wins when it is true, and `autonomy: merge` in loop.yaml does the same |
 | `LAZY_FIX_REPO_CONTEXT` | empty | what the project is and the conventions to follow |
+| `LAZY_FIX_CI_WORKFLOW` | empty | the workflow file (e.g. `ci.yml`) dispatched on the fix branch after the draft opens: a `GITHUB_TOKEN` pull request does not trigger `pull_request`, so the repository's own CI needs this; the workflow must declare `workflow_dispatch` |
 | `LAZY_FIX_PROVIDER` | `minimax` | `minimax`, `openrouter` or `opencode`; `opencode` is the Go gateway (`/inference/go`) |
 | `LAZY_FIX_MODEL` | `MiniMax-M3` | a model the provider serves; with openrouter any id it routes, e.g. `anthropic/claude-3.5-sonnet` |
 | `LAZY_FIX_REVIEW_PROVIDER` | `minimax` | the review of the fix is its own call: `minimax`, `openrouter` or `opencode` — its key is the provider's own secret |
