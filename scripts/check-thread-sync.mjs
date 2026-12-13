@@ -306,6 +306,12 @@ const check = (name, ok, detail = '') => {
     check('the posted comment names the file and the line',
       calls.posted[0] && calls.posted[0].path === 'src/a.ts' && calls.posted[0].line === 10,
       JSON.stringify(calls.posted[0]));
+    // The REST route is `/pulls/{pull_number}/comments`. Octokit drops a
+    // parameter the route does not name, so `pull_request:` built
+    // `/pulls/undefined/comments` and every post returned 404 — a green run
+    // with no inline comments, and a warning per finding.
+    check('the posted comment names the pull request the way the API does',
+      calls.posted[0] && calls.posted[0].pull_number === 7, JSON.stringify(calls.posted[0]));
   }
 
   // Round 2: the same finding, on the same line. Nothing happens.
@@ -436,6 +442,17 @@ const check = (name, ok, detail = '') => {
   check('the reusable workflow checks out at the sha the caller called', /ref: \$\{\{ job\.workflow_sha \}\}/.test(reusable), '');
   check('the reusable workflow does not check out the caller\'s repository',
     !/ref: \$\{\{ github\.workflow_ref/.test(reusable) && !/ref: \$\{\{ github\.workflow_sha/.test(reusable), '');
+
+  // The review workflow is called the same way, so it needs the same fetch.
+  // Its sync step reads the module from `thread-sync-src`; a checkout with no
+  // `path:` would put the file somewhere else and the step would warn that the
+  // module could not be loaded while the job stayed green.
+  check('the review workflow checks out this repository', /repository: agents-market\/github-workflows/.test(reference), '');
+  check('the review workflow checks out at the sha the caller called', /ref: \$\{\{ job\.workflow_sha \}\}/.test(reference), '');
+  const fetchPath = (reference.match(/name: Fetch the thread sync[\s\S]*?path: ([^\s]+)/) || [])[1];
+  check('the review workflow reads the module from the fetched checkout',
+    !!fetchPath && new RegExp(`GITHUB_WORKSPACE, '${fetchPath}', 'scripts', 'thread-sync\\.mjs'`).test(reference),
+    fetchPath || 'no fetch step');
 }
 
 // 13. The contract is written down, and the things it promises are in it.

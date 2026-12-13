@@ -720,7 +720,7 @@ export const syncThreads = async ({ github, context, findings = [], marker, veri
     const body = buildBody({ marker, finding: p.finding, cls: p.class, emoji, verified });
     try {
       await github.rest.pulls.createReviewComment({
-        ...context.repo, pull_request: context.issue.number,
+        ...context.repo, pull_number: context.issue.number,
         commit_id: headSha,
         path: p.finding.file, line: p.finding.line, side: 'RIGHT', body,
       });

@@ -782,9 +782,25 @@ jobs:
       # changing any of them: a consumer reads its own comments back, and a
       # change that breaks the marker breaks the next run silently.
       #
-      # The checkout above already fetched the repository, so the module is
-      # on disk; only the script is needed.
+      # The sync module is a file in this repository. A reusable workflow
+      # called from another repository does not have it, so it fetches it
+      # from here — at the same commit the caller called.
       #
+      # `job.workflow_sha`, not `github.workflow_sha`: for a job defined in a
+      # reusable workflow, the `job` context carries the reusable workflow's
+      # own ref and sha, while `github.*` carries the caller's — which would
+      # check out the caller's repository, find no such file, and warn that
+      # the sync module could not be loaded.
+      - name: Fetch the thread sync
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          repository: agents-market/github-workflows
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: scripts/thread-sync.mjs
+          sparse-checkout-cone-mode: false
+          path: thread-sync-src
+
       # It runs before the summary comment below, because that comment says
       # what was not reported and why — and a verdict is the reason.
       - name: Sync inline review threads
@@ -807,7 +823,7 @@ jobs:
             // ES module is not available on every runner image. `node:path`
             // is a built-in, so `require()` is right for it.
             const path = require('node:path');
-            const SRC = path.join(process.env.GITHUB_WORKSPACE, 'scripts', 'thread-sync.mjs');
+            const SRC = path.join(process.env.GITHUB_WORKSPACE, 'thread-sync-src', 'scripts', 'thread-sync.mjs');
 
             let findings = [];
             try { findings = JSON.parse(process.env.FINDINGS || '[]'); } catch {}
