@@ -234,6 +234,11 @@ The optional variables, and what they do:
 | `LAZY_FIX_REVIEW_MODEL` | provider default | empty takes the provider's default (`MiniMax-M3` on minimax, `deepseek-v4.1-flash` on opencode); one key can cover fix and review |
 | `AGENTSMARKET_CLI_VERSION` | `0.36.0` | pin the CLI; the default is the version the review half pins, so the two halves run one CLI |
 
+The gate scripts hand the payload to the CLI through `--inputs-file` once it
+passes 120 KB, because one argv string above 128 KB dies with
+`Argument list too long`. That flag exists from `@agentsmarket/cli` **0.36.0**;
+a consumer that pins an older CLI keeps the five source files under the limit.
+
 One repository setting has to be on, or the pull request is refused by
 GitHub: Settings → Actions → General → Workflow permissions → "Allow GitHub
 Actions to create and approve pull requests".
@@ -260,6 +265,11 @@ paths:
     autonomy: merge
   - when: 'src/**'
     autonomy: patch
+  # A finding about a test ("this behaviour is not asserted") defaults to
+  # `propose` only when no rule matches it. `src/**` matches every test under
+  # src/, so the rung has to be repeated after it — the last match wins.
+  - when: '*.test.ts|*.spec.ts'
+    autonomy: propose
   - when: '**/escrow*|**/payments*|**/relay*'
     autonomy: manual
 
@@ -325,6 +335,11 @@ everywhere. Version 2 adds `paths:`.
   `LAZY_FIX_AUTO_MERGE` variable, and an `auto_merge: true` dispatch: the draft
   opens and stays a draft, and the issue says which rule refused the merge.
 - `propose` is a floor too: a path under it never merges, whatever else asks.
+- A finding whose path is a test file (`*.test.ts`, `*.spec.ts`) inherits
+  `propose` when **no** rule matches it: the gate cannot prove an added
+  assertion — it passes on the old code too. A matching `paths:` rule is the
+  repository speaking and wins, so a broad `src/**` sends test findings to
+  `patch` unless a later test rule names `propose` (see the example above).
 - `canary` is reserved by #6 and refused until its machinery exists. A policy
   that names one fails in the job that reads the policy, before the model runs.
 
