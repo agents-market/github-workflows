@@ -23,6 +23,7 @@ inputs:
   repo_context: "TypeScript, vitest. Tests live in tests/**/*.test.ts."
   require_test: true
   max_files: 2
+  mode: propose
 assertions:
   - type: exists
     path: analyze_finding.analysis
@@ -30,3 +31,5 @@ assertions:
     path: propose_fix.analysis
   - type: exists
     path: propose_fix.fix
+  - type: exists
+    path: propose_fix.fix.adr

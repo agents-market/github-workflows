@@ -196,15 +196,17 @@ stages:
 
       The mode is in the inputs below. When it is `propose`, the caller's
       policy marked this path as one where a human decides: write the proposal
-      and no patch, whatever the analysis below says about fixability. The
-      proposal is the answer: the problem, at least two options, what each
-      costs and risks, how we will know it is done, and what would prove the
-      proposal wrong.
+      and no patch, whatever the analysis below says about realness or
+      fixability. The proposal is the answer: the problem, at least two options,
+      what each costs and risks, how we will know it is done, and what would
+      prove the proposal wrong. It stands even when the analysis says the
+      finding is not real — say so in the problem and let one option be to
+      close it.
 
-      The analysis below decided whether the finding is real. When it says the
-      finding is not real, answer anyway with an empty `edits` array,
-      `confidence` 0.0, an empty `test_content` and no `adr`: there is nothing
-      to fix and nothing to decide.
+      In `patch` mode, the analysis below decided whether the finding is real.
+      When it says the finding is not real, answer with an empty `edits`
+      array, `confidence` 0.0, an empty `test_content` and no `adr`: there is
+      nothing to fix and nothing to decide.
 
       When it says the finding is real but not fixable, answer with an empty
       `edits` array, `confidence` 0.0, an empty `test_content` — and the

@@ -356,7 +356,9 @@ run ends differently — the policy marked the path, and that is the answer.
 The model is asked for the proposal, not for a patch: the problem, at least
 two options, the cost, the risk, the acceptance criteria and what would prove
 the proposal wrong. The model is not asked whether the finding could have been
-patched: the policy says which paths are decided by a human.
+patched: the policy says which paths are decided by a human. That holds even
+when the first pass calls the finding not real — the gate reads the rung
+before the verdict, and the proposal can name closing it as one of the options.
 
 - the gate sees that the rung is `propose` and refuses the patch, whatever the
   model wrote — the proposal travels on its step output;

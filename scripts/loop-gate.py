@@ -251,14 +251,13 @@ def main() -> int:
     if not answer:
         fail('the pipeline returned no patch')
     analysis, fix = answer.get('analysis') or {}, answer.get('fix') or {}
-    if not analysis.get('is_real'):
-        fail('the finding is not real in the current checkout',
-             analysis.get('explanation', ''))
     if (os.environ.get('AUTONOMY') or '') == 'propose':
-        # The policy marked this path as one where a human decides. The
-        # proposal travels to the report job, which files it as an issue — a
-        # proposal that lives in a log is a proposal nobody reads. No pull
-        # request opens, whatever the model wrote.
+        # The policy marked this path as one where a human decides: the rung
+        # is checked before the model's verdict, because a proposal is the
+        # answer even when the first pass calls the finding not real — closing
+        # it is one of the options. The proposal travels to the report job,
+        # which files it as an issue — a proposal that lives in a log is a
+        # proposal nobody reads. No pull request opens, whatever the model wrote.
         adr = fix.get('adr')
         if not isinstance(adr, dict) or not adr:
             fail('the path is proposed, and the model wrote no proposal')
@@ -266,6 +265,9 @@ def main() -> int:
                                     separators=(',', ':')))
         fail('the path is proposed, not patched',
              'the policy marked this path as one where a human decides')
+    if not analysis.get('is_real'):
+        fail('the finding is not real in the current checkout',
+             analysis.get('explanation', ''))
     if not analysis.get('fixable'):
         fail('the finding is not mechanically fixable',
              analysis.get('explanation', ''))

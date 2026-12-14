@@ -500,6 +500,19 @@ def main() -> int:
               and 'proposal<<AGENTSMARKET_EOF' in text
               and ADR['problem'] in text, reason(failure))
 
+    @case('a proposed path still proposes when the model says not real')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        done, failure, _, output = run_gate(
+            repo, result([], confidence=0.0, is_real=False, fixable=False,
+                         adr=ADR),
+            autonomy='propose')
+        text = output.read_text() if output.is_file() else ''
+        check('a proposed path still proposes when the model says not real',
+              done.returncode != 0
+              and 'proposed, not patched' in reason(failure)
+              and ADR['problem'] in text, reason(failure))
+
     @case('a proposed path never patches, whatever the model wrote')
     def _(tmp: Path) -> None:
         repo = make_repo(tmp)
