@@ -351,6 +351,9 @@ def main() -> int:
               subject == 'revert(loop): #123 fix: a title'
               and '<!-- agentsmarket-revert-pr:123 -->' in body,
               f'{subject}\n{body}')
+        check('  the revert commit carries the signal block',
+              'sig-1' in body and 'cloudwatch:prod' in body
+              and 'error rate > 5%' in body, body)
         check('  the revert PR carries Reverts and the marker',
               any('Reverts #123' in call and '<!-- agentsmarket-revert-pr:123 -->' in call
                   for call in calls), str(calls))
@@ -416,7 +419,9 @@ def main() -> int:
         try:
             os.chdir(merge_work)
             sha, conflict = loop_revert.revert_commit(
-                merge_sha, 9, 'merge title', 'main', 'agentsmarket/revert-pr-9')
+                loop_revert.normalize_payload(payload(), 'o/r'),
+                merge_sha, 9, 'merge title', 'main',
+                'agentsmarket/revert-pr-9')
         finally:
             os.chdir(saved_cwd)
         check('a merge commit is reverted with -m 1',

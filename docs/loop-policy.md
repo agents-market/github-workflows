@@ -360,7 +360,10 @@ than one that refuses to load.
 revert workflow. Without the revert half the rung is only `merge` under
 another name, so the two ship together. The kill criterion for a production
 path is ten merged loop patches that a human has read; `web3eco/blockchain`
-stays on `patch` until it reaches ten.
+stays on `patch` until it reaches ten. The public
+`agents-market/loop-smoke` repository is the test bed: its `src/format.ts`
+path is canary, and its revert path ran the same script inline (the
+shared-actions reusable is private) before the machinery was released.
 
 ### The signal
 
