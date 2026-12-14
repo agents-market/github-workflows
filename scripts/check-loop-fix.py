@@ -338,18 +338,52 @@ paths:
             raised = True
         check('a paths block is an error without version 2', raised)
 
-    @case('a reserved rung is refused, not read as patch')
+    @case('an unknown rung is refused')
     def _(tmp: Path) -> None:
-        for rung in ('canary',):
-            root = tmp / rung
+        root = tmp / 'repo'
+        root.mkdir()
+        policy_file(root, 'autonomy: warp\n')
+        try:
+            loop_fix.policy(root=root)
+            raised = False
+        except SystemExit:
+            raised = True
+        check('an unknown rung is refused', raised)
+
+    @case('the canary rung turns the merge on')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        root.mkdir()
+        policy_file(root, 'autonomy: canary\n')
+        out = loop_fix.policy(root=root)
+        check('the canary rung turns the merge on',
+              out['autonomy'] == 'canary' and out['auto_merge'] == 'true',
+              str(out))
+
+    @case('a canary rule on a gate-denied path is refused before the model runs')
+    def _(tmp: Path) -> None:
+        for prefix in ('.git/', '.github/', '.agentsmarket/'):
+            root = tmp / prefix.rstrip('/').replace('.', 'dot')
             root.mkdir()
-            policy_file(root, f'autonomy: {rung}\n')
+            policy_file(root, """
+version: 2
+autonomy: patch
+paths:
+  - when: '*'
+    autonomy: canary
+""")
+            os.environ['FINDING_PATH'] = f'{prefix}file.txt'
             try:
-                loop_fix.policy(root=root)
-                raised = False
-            except SystemExit:
-                raised = True
-            check(f'  {rung} is refused until its machinery exists', raised)
+                try:
+                    loop_fix.policy(root=root)
+                    raised = ''
+                except SystemExit as error:
+                    raised = str(error)
+                check(f'  canary is refused under {prefix}',
+                      'canary' in raised and 'file.txt' in raised
+                      and prefix in raised, raised)
+            finally:
+                os.environ.pop('FINDING_PATH', None)
 
     @case('the propose rung is a rung, and it never merges')
     def _(tmp: Path) -> None:
@@ -1552,6 +1586,51 @@ paths:
             (loop_fix.push, loop_fix.merge, loop_fix.comment_issue,
              loop_fix.open_pull_request) = saved_funcs
         check('  the same run without the rule reaches the merge',
+              code == 0 and 'merge' in done, str(done))
+
+    @case('a canary path reaches the merge')
+    def _(tmp: Path) -> None:
+        env, repo, _ = publish_fixture(
+            tmp, 'version: 2\nautonomy: canary\n', {
+                'review_status': 'passed', 'review_finding_counts': '{}',
+                'review_max_severity': '', 'review_ref': 'c' * 40,
+                'review_pipelines': '[]'},
+            diff='--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-const a = 1;\n+const a = 2;\n')
+        receipt_file = Path(env['VERIFIED_DIR']) / 'loop-receipt.json'
+        receipt = json.loads(receipt_file.read_text())
+        receipt['autonomy'] = {'rung': 'canary', 'rule': '', 'paths_sha': ''}
+        receipt_file.write_text(json.dumps(receipt))
+        env['AUTO_MERGE'] = 'true'
+        done: list[str] = []
+        saved_funcs = (loop_fix.push, loop_fix.merge, loop_fix.comment_issue,
+                       loop_fix.open_pull_request)
+        loop_fix.push = lambda: 0
+        loop_fix.merge = lambda: done.append('merge') or 0
+        loop_fix.comment_issue = lambda body: done.append(body)
+
+        def fake_open():
+            loop_fix.OPENED_URL = 'https://example.test/pr/1'
+            return 0
+
+        loop_fix.open_pull_request = fake_open
+        saved_env, saved_cwd = dict(os.environ), os.getcwd()
+        saved_files = loop_fix.RESULT_FILE, loop_fix.VERDICT_FILE
+        loop_fix.RESULT_FILE = tmp / 'result.json'
+        loop_fix.VERDICT_FILE = VERDICT
+        loop_fix.OPENED_URL = ''
+        try:
+            os.environ.clear()
+            os.environ.update(env)
+            os.chdir(repo)
+            code = loop_fix.publish()
+        finally:
+            os.chdir(saved_cwd)
+            os.environ.clear()
+            os.environ.update(saved_env)
+            loop_fix.RESULT_FILE, loop_fix.VERDICT_FILE = saved_files
+            (loop_fix.push, loop_fix.merge, loop_fix.comment_issue,
+             loop_fix.open_pull_request) = saved_funcs
+        check('a canary path reaches the merge',
               code == 0 and 'merge' in done, str(done))
 
     for name, fn in cases:

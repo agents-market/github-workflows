@@ -273,22 +273,16 @@ def severity_list(value, default: list[str]) -> str:
     return json.dumps([str(item).strip().lower() for item in value if str(item).strip()])
 
 
-# The rungs the policy file may name today. `canary` is in the schema and
-# refused until its machinery exists: it needs the measurement the issue sets
-# as its kill criterion. A reserved rung that parsed as `patch` would be a
-# policy that silently did less than it says.
-AUTONOMY_RUNGS = ('plan', 'issue', 'propose', 'patch', 'manual', 'merge', 'release')
-RESERVED_RUNGS = {
-    'canary': ('`autonomy: canary` is not enabled: at least 10 patches on the '
-               'path must be read by a human, and the rollback fired once'),
-}
+# The rungs the policy file may name today. An unknown rung is refused;
+# one that parsed as `patch` would be a policy that silently did less than
+# it says.
+AUTONOMY_RUNGS = ('plan', 'issue', 'propose', 'patch', 'manual', 'merge', 'canary', 'release')
+CANARY_DENIED_PREFIXES = ('.git/', '.github/', '.agentsmarket/')
 
 
 def autonomy_value(value) -> str:
     """One rung, validated. Empty means unset, which reads as `patch`."""
     rung = text_of(value).lower()
-    if rung in RESERVED_RUNGS:
-        raise SystemExit(f'::error::{RESERVED_RUNGS[rung]}')
     if rung and rung not in AUTONOMY_RUNGS:
         raise SystemExit(f'::error::autonomy {rung!r} is not one of '
                          f'{", ".join(AUTONOMY_RUNGS)}')
@@ -398,7 +392,7 @@ def auto_merge(dispatch: str, variable: str, autonomy: str) -> str:
     where the rule can be named.
     """
     asked = (dispatch or '').lower() == 'true' or (variable or '').lower() == 'true'
-    return 'true' if asked or autonomy in ('merge', 'release') else ''
+    return 'true' if asked or autonomy in ('merge', 'canary', 'release') else ''
 
 
 def policy(root: Path | None = None, path: Path | None = None) -> dict:
@@ -416,7 +410,16 @@ def policy(root: Path | None = None, path: Path | None = None) -> dict:
     if path.is_file():
         doc = load_yaml(path)
         out = policy_values(doc)
-        rung, rule = effective_autonomy(out, os.environ.get('FINDING_PATH', ''))
+        finding_path = os.environ.get('FINDING_PATH', '')
+        rung, rule = effective_autonomy(out, finding_path)
+        if rung == 'canary' and finding_path:
+            denied = next((prefix for prefix in CANARY_DENIED_PREFIXES
+                           if finding_path == prefix.rstrip('/')
+                           or finding_path.startswith(prefix)), '')
+            if denied:
+                raise SystemExit(
+                    f'::error::autonomy canary is refused for {finding_path!r}: '
+                    f'{denied!r} is a path the gate will not patch')
         out['autonomy'] = rung
         out['path_rule'] = rule
         print(f"policy: {path.relative_to(root)} — autonomy {rung}"
