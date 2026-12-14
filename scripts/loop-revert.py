@@ -11,6 +11,7 @@ the default branch directly.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -36,12 +37,40 @@ class Refusal(Exception):
         self.comment = comment
 
 
+def redact(text: str) -> str:
+    """Keep a token out of a log line or a receipt reason."""
+    token = os.environ.get('GH_TOKEN')
+    if token:
+        text = text.replace(token, '***')
+    return re.sub(r'//x-access-token:[^@\s]+@', '//x-access-token:***@', text)
+
+
+def git_env() -> dict:
+    """The environment for git, with an auth header for a private origin.
+
+    `persist-credentials: false` leaves the checkout without a token in its
+    remote URL; the header lets fetch and push authenticate without putting
+    the token in argv or in the remote URL.
+    """
+    env = dict(os.environ)
+    token = os.environ.get('GH_TOKEN')
+    if token:
+        basic = base64.b64encode(
+            f'x-access-token:{token}'.encode()).decode()
+        env.update({
+            'GIT_CONFIG_COUNT': '1',
+            'GIT_CONFIG_KEY_0': 'http.https://github.com/.extraheader',
+            'GIT_CONFIG_VALUE_0': f'AUTHORIZATION: basic {basic}',
+        })
+    return env
+
+
 def gh(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     """Run one GitHub CLI call."""
     done = subprocess.run(['gh', *args], capture_output=True, text=True)
     if check and done.returncode != 0:
         detail = (done.stderr or done.stdout or '').strip()
-        raise RuntimeError(f'gh {" ".join(args)} failed: {detail}')
+        raise RuntimeError(f'gh {" ".join(args)} failed: {redact(detail)}')
     return done
 
 
@@ -52,10 +81,11 @@ def gh_json(*args: str):
 
 def git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     """Run one git call."""
-    done = subprocess.run(['git', *args], capture_output=True, text=True)
+    done = subprocess.run(['git', *args], capture_output=True, text=True,
+                          env=git_env())
     if check and done.returncode != 0:
         detail = (done.stderr or done.stdout or '').strip()
-        raise RuntimeError(f'git {" ".join(args)} failed: {detail}')
+        raise RuntimeError(f'git {" ".join(args)} failed: {redact(detail)}')
     return done
 
 
@@ -254,10 +284,17 @@ def comment_marker(pr: int, revert_pr: int) -> str:
 
 
 def existing_revert(repo: str, branch: str) -> dict | None:
-    """The revert pull request already on this branch, open or merged."""
+    """The open or merged revert pull request on this branch, if any.
+
+    A closed, unmerged revert PR was cancelled by a human; it is not proof
+    that the canary merge was reverted and must not block a later signal.
+    """
     found = gh_json('pr', 'list', '--repo', repo, '--head', branch,
                     '--state', 'all', '--json', 'number,state,url,mergedAt')
-    return found[0] if found else None
+    for item in found or []:
+        if item.get('state') == 'OPEN' or item.get('mergedAt'):
+            return item
+    return None
 
 
 def already_commented(repo: str, pr: int, marker: str) -> bool:
@@ -298,10 +335,7 @@ def revert_commit(merge_sha: str, pr: int, title: str, default_branch: str,
 
 
 def push_branch(repo: str, branch: str) -> None:
-    """Push the revert branch; the token is set here, not before tests."""
-    token = os.environ['GH_TOKEN']
-    git('remote', 'set-url', 'origin',
-        f'https://x-access-token:{token}@github.com/{repo}.git')
+    """Push the revert branch; git_env carries the origin auth header."""
     git('fetch', '-q', 'origin',
         f'+refs/heads/{branch}:refs/remotes/origin/{branch}', check=False)
     git('push', '--force-with-lease', 'origin', f'HEAD:{branch}')
@@ -381,7 +415,7 @@ def revert() -> int:
     def finish(doc: dict, code: int) -> int:
         write_receipt(receipt_path, doc)
         if doc['action'] in ('refused', 'conflict'):
-            print(f'::error::{doc["reason"]}')
+            print(f'::error::{redact(doc["reason"] or "")}')
         return code
 
     try:
@@ -396,49 +430,64 @@ def revert() -> int:
                 pass
         partial = {'pr': payload['pr']} if error.comment and payload else None
         return finish(make_receipt(payload, partial, 'refused',
-                                   reason=error.reason), 1)
+                                   reason=redact(error.reason)), 1)
     except Exception as error:
         return finish(make_receipt(payload, None, 'refused',
-                                   reason=str(error)), 1)
+                                   reason=redact(str(error))), 1)
 
     branch = f'agentsmarket/revert-pr-{target["pr"]}'
+    revert_state: dict | None = None
     try:
         existing = existing_revert(repo, branch)
         if existing:
             number = existing['number']
             url = existing.get('url') or branch
-            marker = comment_marker(target['pr'], number)
-            if not already_commented(repo, target['pr'], marker):
-                comment_original(repo, target, payload,
-                                 f'The canary merge was already reverted: {url}',
-                                 marker)
+            revert_state = {'pr': number, 'branch': branch, 'sha': None}
+            try:
+                marker = comment_marker(target['pr'], number)
+                if not already_commented(repo, target['pr'], marker):
+                    comment_original(repo, target, payload,
+                                     f'The canary merge was already reverted: {url}',
+                                     marker)
+            except Exception as error:
+                print('::warning::the revert PR exists but the comment failed: '
+                      f'{redact(str(error))}')
             return finish(make_receipt(
-                payload, target, 'already',
-                revert={'pr': number, 'branch': branch, 'sha': None}), 0)
+                payload, target, 'already', revert=revert_state), 0)
 
         sha, conflict = revert_commit(
             target['merge_sha'], target['pr'], target['title'],
             default_branch, branch)
         if conflict is not None:
-            comment_original(
-                repo, target, payload,
-                'The canary revert needs a human: the revert conflicts with '
-                f'the default branch ({conflict})')
+            try:
+                comment_original(
+                    repo, target, payload,
+                    'The canary revert needs a human: the revert conflicts with '
+                    f'the default branch ({conflict})')
+            except Exception as error:
+                print('::warning::the conflict comment failed: '
+                      f'{redact(str(error))}')
             return finish(make_receipt(payload, target, 'conflict',
-                                       reason=conflict), 1)
+                                       reason=redact(conflict)), 1)
 
+        revert_state = {'pr': None, 'branch': branch, 'sha': sha}
         push_branch(repo, branch)
         revert_pr, revert_url = open_revert_pr(
             repo, branch, default_branch, target, payload)
+        revert_state['pr'] = revert_pr
         note = enable_auto_merge(repo, revert_pr, revert_url)
         marker = comment_marker(target['pr'], revert_pr)
-        comment_original(repo, target, payload, note, marker)
+        try:
+            comment_original(repo, target, payload, note, marker)
+        except Exception as error:
+            print('::warning::the revert PR is open but the comment failed: '
+                  f'{redact(str(error))}')
         return finish(make_receipt(
-            payload, target, 'reverted',
-            revert={'pr': revert_pr, 'branch': branch, 'sha': sha}), 0)
+            payload, target, 'reverted', revert=revert_state), 0)
     except Exception as error:
         return finish(make_receipt(payload, target, 'refused',
-                                   reason=str(error)), 1)
+                                   reason=redact(str(error)),
+                                   revert=revert_state), 1)
 
 
 def main(argv: list[str]) -> int:
