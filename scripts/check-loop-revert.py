@@ -107,6 +107,127 @@ def target_with(pr: dict, raw: dict | None = None) -> tuple[dict, loop_revert.Re
         loop_revert.gh_json = saved
 
 
+def git_run(repo: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(['git', *args], cwd=repo, check=True,
+                          capture_output=True, text=True)
+
+
+def make_git_repo(tmp: Path, conflict: bool = False) -> tuple[Path, str]:
+    work = tmp / 'work'
+    work.mkdir(parents=True)
+    bare = tmp / 'remote.git'
+    subprocess.run(['git', 'init', '-q', '--bare', str(bare)], check=True)
+    git_run(work, 'init', '-q')
+    git_run(work, 'checkout', '-q', '-b', 'main')
+    git_run(work, 'config', 'user.name', 'Test')
+    git_run(work, 'config', 'user.email', 'test@example.com')
+    (work / 'a.txt').write_text('one\n')
+    git_run(work, 'add', 'a.txt')
+    git_run(work, 'commit', '-q', '-m', 'base')
+    (work / 'a.txt').write_text('two\n')
+    git_run(work, 'commit', '-q', '-am', 'change')
+    change = git_run(work, 'rev-parse', 'HEAD').stdout.strip()
+    if conflict:
+        (work / 'a.txt').write_text('three\n')
+        git_run(work, 'commit', '-q', '-am', 'later')
+    git_run(work, 'remote', 'add', 'origin', str(bare))
+    git_run(work, 'push', '-q', 'origin', 'main')
+    git_run(work, 'fetch', '-q', 'origin')
+    return work, change
+
+
+def make_merge_repo(tmp: Path) -> tuple[Path, str]:
+    work = tmp / 'merge-work'
+    work.mkdir(parents=True)
+    bare = tmp / 'merge-remote.git'
+    subprocess.run(['git', 'init', '-q', '--bare', str(bare)], check=True)
+    git_run(work, 'init', '-q')
+    git_run(work, 'checkout', '-q', '-b', 'main')
+    git_run(work, 'config', 'user.name', 'Test')
+    git_run(work, 'config', 'user.email', 'test@example.com')
+    (work / 'a.txt').write_text('base a\n')
+    (work / 'b.txt').write_text('base b\n')
+    git_run(work, 'add', 'a.txt', 'b.txt')
+    git_run(work, 'commit', '-q', '-m', 'base')
+    git_run(work, 'checkout', '-q', '-b', 'feature')
+    (work / 'b.txt').write_text('feature b\n')
+    git_run(work, 'commit', '-q', '-am', 'feature change')
+    git_run(work, 'checkout', '-q', 'main')
+    (work / 'a.txt').write_text('main a\n')
+    git_run(work, 'commit', '-q', '-am', 'main change')
+    git_run(work, 'merge', '-q', '--no-ff', 'feature', '-m', 'merge feature')
+    merge_sha = git_run(work, 'rev-parse', 'HEAD').stdout.strip()
+    git_run(work, 'remote', 'add', 'origin', str(bare))
+    git_run(work, 'push', '-q', 'origin', 'main')
+    git_run(work, 'fetch', '-q', 'origin')
+    return work, merge_sha
+
+
+class FakeGh:
+    def __init__(self, target: dict, existing=None, comments=None,
+                 allow: bool = True, pr_url: str = 'https://github.com/o/r/pull/124'):
+        self.target = target
+        self.existing = existing or []
+        self.comments = comments or []
+        self.allow = allow
+        self.pr_url = pr_url
+        self.calls: list[tuple[str, ...]] = []
+        self.pushes: list[str] = []
+
+    def gh_json(self, *args):
+        if args == ('api', 'repos/o/r/pulls/123'):
+            return self.target
+        if args[:2] == ('pr', 'list'):
+            return self.existing
+        if args[:2] == ('pr', 'view'):
+            return {'comments': self.comments}
+        if args == ('api', 'repos/o/r', '--jq', '.allow_auto_merge'):
+            return self.allow
+        raise AssertionError(f'unexpected gh_json: {args}')
+
+    def gh(self, *args, check: bool = True):
+        self.calls.append(args)
+        if args[:2] == ('pr', 'create'):
+            return subprocess.CompletedProcess(['gh', *args], 0, self.pr_url, '')
+        return subprocess.CompletedProcess(['gh', *args], 0, '', '')
+
+
+def invoke_revert(work: Path, fake, raw: dict | None = None,
+                  event_name: str = 'repository_dispatch'):
+    tmp = work.parent
+    event_path = write_event(tmp, event_name, raw or payload())
+    receipt_path = tmp / 'receipt.json'
+    if receipt_path.exists():
+        receipt_path.unlink()
+    saved_env, saved_cwd = dict(os.environ), os.getcwd()
+    saved = (loop_revert.gh, loop_revert.gh_json, loop_revert.push_branch)
+    try:
+        os.environ.clear()
+        os.environ.update({
+            'PATH': saved_env.get('PATH', ''),
+            'GH_TOKEN': 'gh-token',
+            'REPO': 'o/r',
+            'DEFAULT_BRANCH': 'main',
+            'GITHUB_REPOSITORY': 'o/r',
+            'GITHUB_RUN_ID': '9',
+            'GITHUB_EVENT_NAME': event_name,
+            'GITHUB_EVENT_PATH': str(event_path),
+            'RECEIPT_FILE': str(receipt_path),
+        })
+        loop_revert.gh = fake.gh
+        loop_revert.gh_json = fake.gh_json
+        loop_revert.push_branch = lambda repo, branch: fake.pushes.append(branch)
+        os.chdir(work)
+        code = loop_revert.revert()
+    finally:
+        os.chdir(saved_cwd)
+        os.environ.clear()
+        os.environ.update(saved_env)
+        loop_revert.gh, loop_revert.gh_json, loop_revert.push_branch = saved
+    receipt = json.loads(receipt_path.read_text()) if receipt_path.exists() else None
+    return code, receipt
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
@@ -214,6 +335,133 @@ def main() -> int:
         loop_revert.write_receipt(receipt_path, receipt)
         check('the receipt is written as JSON',
               json.loads(receipt_path.read_text()) == receipt)
+
+        # --- the revert flow
+        work, change = make_git_repo(tmp / 'happy')
+        fake = FakeGh(pr_doc(merge_commit_sha=change))
+        code, receipt = invoke_revert(work, fake, payload(merged_sha=change))
+        subject = git_run(work, 'log', '-1', '--format=%s').stdout.strip()
+        body = git_run(work, 'log', '-1', '--format=%B').stdout
+        calls = [' '.join(call) for call in fake.calls]
+        check('a valid signal reverts the merge on a branch and opens a PR',
+              code == 0 and fake.pushes == ['agentsmarket/revert-pr-123']
+              and any('pr create' in call for call in calls), f'{code} {calls}')
+        check('  the revert commit names the PR and carries the marker',
+              subject == 'revert(loop): #123 fix: a title'
+              and '<!-- agentsmarket-revert-pr:123 -->' in body,
+              f'{subject}\n{body}')
+        check('  the revert PR carries Reverts and the marker',
+              any('Reverts #123' in call and '<!-- agentsmarket-revert-pr:123 -->' in call
+                  for call in calls), str(calls))
+        check('  auto-merge is enabled and both threads are told',
+              any('pr merge 124' in call and '--auto' in call for call in calls)
+              and any('pr comment 123' in call
+                      and '<!-- agentsmarket-revert:123:124 -->' in call
+                      for call in calls)
+              and any('issue comment 7' in call
+                      and '<!-- agentsmarket-revert:123:124 -->' in call
+                      for call in calls), str(calls))
+        check('  the receipt records the revert',
+              receipt is not None and receipt['action'] == 'reverted'
+              and receipt['revert']['pr'] == 124
+              and receipt['revert']['branch'] == 'agentsmarket/revert-pr-123'
+              and receipt['target']['rung'] == 'canary', str(receipt))
+
+        work, change = make_git_repo(tmp / 'no-auto')
+        fake = FakeGh(pr_doc(merge_commit_sha=change), allow=False)
+        code, receipt = invoke_revert(work, fake, payload(merged_sha=change))
+        calls = [' '.join(call) for call in fake.calls]
+        check('without allow_auto_merge the revert PR opens and names a human',
+              code == 0 and any('pr create' in call for call in calls)
+              and not any('pr merge' in call for call in calls)
+              and any('pr comment 123' in call and 'human' in call.lower()
+                      for call in calls)
+              and receipt['action'] == 'reverted', f'{calls} {receipt}')
+
+        work, change = make_git_repo(tmp / 'conflict', conflict=True)
+        fake = FakeGh(pr_doc(merge_commit_sha=change))
+        code, receipt = invoke_revert(work, fake, payload(merged_sha=change))
+        status = git_run(work, 'status', '--porcelain').stdout.strip()
+        calls = [' '.join(call) for call in fake.calls]
+        check('a conflicting revert stops cleanly and tells the PR',
+              code == 1 and status == '' and fake.pushes == []
+              and not any('pr create' in call for call in calls)
+              and any('pr comment 123' in call for call in calls)
+              and receipt['action'] == 'conflict', f'{code} {status} {calls} {receipt}')
+
+        work, change = make_git_repo(tmp / 'duplicate')
+        existing = [{'number': 124, 'state': 'OPEN',
+                     'url': 'https://github.com/o/r/pull/124', 'mergedAt': None}]
+        fake = FakeGh(pr_doc(merge_commit_sha=change), existing=existing)
+        code, receipt = invoke_revert(work, fake, payload(merged_sha=change))
+        calls = [' '.join(call) for call in fake.calls]
+        check('a duplicate signal records already and does not revert again',
+              code == 0 and receipt['action'] == 'already' and fake.pushes == []
+              and not any('pr create' in call for call in calls)
+              and any('pr comment 123' in call
+                      and '<!-- agentsmarket-revert:123:124 -->' in call
+                      for call in calls), f'{calls} {receipt}')
+
+        fake = FakeGh(pr_doc(merge_commit_sha=change), existing=existing,
+                      comments=[{'body': 'reverted <!-- agentsmarket-revert:123:124 -->'}])
+        code, receipt = invoke_revert(work, fake, payload(merged_sha=change))
+        check('  a second duplicate does not duplicate the comment',
+              code == 0 and receipt['action'] == 'already'
+              and not any('pr comment' in ' '.join(call) for call in fake.calls),
+              str(fake.calls))
+
+        merge_work, merge_sha = make_merge_repo(tmp / 'merge-commit')
+        saved_cwd = os.getcwd()
+        try:
+            os.chdir(merge_work)
+            sha, conflict = loop_revert.revert_commit(
+                merge_sha, 9, 'merge title', 'main', 'agentsmarket/revert-pr-9')
+        finally:
+            os.chdir(saved_cwd)
+        check('a merge commit is reverted with -m 1',
+              conflict is None and bool(sha)
+              and (merge_work / 'b.txt').read_text() == 'base b\n'
+              and (merge_work / 'a.txt').read_text() == 'main a\n',
+              f'{sha} {conflict}')
+
+        # refusal matrix wire-up: human PR gets no comment, a loop PR gets one
+        work, change = make_git_repo(tmp / 'refuse-human')
+        fake = FakeGh(pr_doc(body='a human pull request', merge_commit_sha=change))
+        code, receipt = invoke_revert(work, fake, payload(merged_sha=change))
+        check('a human PR refusal leaves no comment',
+              code == 1 and receipt['action'] == 'refused'
+              and not any('comment' in ' '.join(call) for call in fake.calls),
+              str(fake.calls))
+
+        work, change = make_git_repo(tmp / 'refuse-loop')
+        fake = FakeGh(pr_doc(merged=False, merge_commit_sha=change))
+        code, receipt = invoke_revert(work, fake, payload(merged_sha=change))
+        calls = [' '.join(call) for call in fake.calls]
+        check('a loop PR refusal is commented once',
+              code == 1 and receipt['action'] == 'refused'
+              and sum('pr comment 123' in call for call in calls) == 1,
+              str(calls))
+
+        work, change = make_git_repo(tmp / 'refuse-unknown')
+        fake = FakeGh(pr_doc(merge_commit_sha=change))
+
+        def missing(*args):
+            raise RuntimeError('HTTP 404')
+
+        fake.gh_json = missing
+        code, receipt = invoke_revert(work, fake, payload(merged_sha=change))
+        check('an unknown PR refusal leaves no comment and no target',
+              code == 1 and receipt['action'] == 'refused'
+              and receipt['target'] is None and fake.calls == [],
+              f'{fake.calls} {receipt}')
+
+        work, change = make_git_repo(tmp / 'refuse-payload')
+        fake = FakeGh(pr_doc(merge_commit_sha=change))
+        code, receipt = invoke_revert(work, fake, payload(schema=2))
+        check('a bad payload writes a refused receipt without calling GitHub',
+              code == 1 and receipt['action'] == 'refused'
+              and receipt['target'] is None and fake.calls == [],
+              f'{fake.calls} {receipt}')
 
     print(f'\n{failures} failures')
     return 1 if failures else 0

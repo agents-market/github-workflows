@@ -246,3 +246,207 @@ def write_receipt(path: Path, doc: dict) -> None:
     """Write the receipt JSON, creating its directory when needed."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(doc, indent=2) + '\n')
+
+
+def comment_marker(pr: int, revert_pr: int) -> str:
+    """The hidden marker that makes one revert comment idempotent."""
+    return f'<!-- agentsmarket-revert:{pr}:{revert_pr} -->'
+
+
+def existing_revert(repo: str, branch: str) -> dict | None:
+    """The revert pull request already on this branch, open or merged."""
+    found = gh_json('pr', 'list', '--repo', repo, '--head', branch,
+                    '--state', 'all', '--json', 'number,state,url,mergedAt')
+    return found[0] if found else None
+
+
+def already_commented(repo: str, pr: int, marker: str) -> bool:
+    """Whether a comment on the PR already carries the marker."""
+    doc = gh_json('pr', 'view', str(pr), '--repo', repo,
+                  '--json', 'comments')
+    return any(marker in (comment.get('body') or '')
+               for comment in (doc or {}).get('comments') or [])
+
+
+def revert_commit(merge_sha: str, pr: int, title: str, default_branch: str,
+                  branch: str) -> tuple[str | None, str | None]:
+    """Revert the merge commit on a branch from the default branch.
+
+    Returns `(sha, None)` on success and `(None, reason)` on a conflict.
+    """
+    git('fetch', '-q', 'origin',
+        f'+refs/heads/{default_branch}:refs/remotes/origin/{default_branch}')
+    git('checkout', '-B', branch, f'origin/{default_branch}')
+    parents = git('rev-list', '--parents', '-n', '1',
+                  merge_sha).stdout.split()[1:]
+    args = ['revert', '--no-commit']
+    if len(parents) > 1:
+        args.extend(['-m', '1'])
+    args.append(merge_sha)
+    done = git(*args, check=False)
+    if done.returncode != 0:
+        git('revert', '--abort', check=False)
+        git('reset', '--hard', f'origin/{default_branch}', check=False)
+        detail = (done.stderr or done.stdout or '').strip()
+        return None, detail or 'the revert does not apply cleanly'
+    git('config', 'user.name', 'github-actions[bot]')
+    git('config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com')
+    subject = f'revert(loop): #{pr} {title}'.strip()
+    body = f'Reverts #{pr}.\n\n<!-- agentsmarket-revert-pr:{pr} -->'
+    git('commit', '-q', '-m', subject, '-m', body)
+    return git('rev-parse', 'HEAD').stdout.strip(), None
+
+
+def push_branch(repo: str, branch: str) -> None:
+    """Push the revert branch; the token is set here, not before tests."""
+    token = os.environ['GH_TOKEN']
+    git('remote', 'set-url', 'origin',
+        f'https://x-access-token:{token}@github.com/{repo}.git')
+    git('fetch', '-q', 'origin',
+        f'+refs/heads/{branch}:refs/remotes/origin/{branch}', check=False)
+    git('push', '--force-with-lease', 'origin', f'HEAD:{branch}')
+
+
+def open_revert_pr(repo: str, branch: str, default_branch: str,
+                   target: dict, payload: dict) -> tuple[int, str]:
+    """Open the revert pull request and return its number and URL."""
+    title = f'revert(loop): #{target["pr"]} {target["title"]}'.strip()
+    body = '\n'.join([
+        f'Reverts #{target["pr"]}.',
+        '',
+        f'Signal `{payload["signal_id"]}` from `{payload["source"]}`:',
+        payload['reason'],
+        '',
+        f'<!-- agentsmarket-revert-pr:{target["pr"]} -->',
+    ])
+    done = gh('pr', 'create', '--repo', repo, '--head', branch,
+              '--base', default_branch, '--title', title, '--body', body)
+    url = done.stdout.strip()
+    match = re.search(r'/pull/(\d+)\b', url)
+    if not match:
+        raise RuntimeError(f'the revert pull request URL has no number: {url!r}')
+    return int(match.group(1)), url
+
+
+def enable_auto_merge(repo: str, revert_pr: int, revert_url: str) -> str:
+    """Enable auto-merge on the revert PR, or say a human must merge it."""
+    try:
+        allow = gh_json('api', f'repos/{repo}', '--jq', '.allow_auto_merge')
+    except Exception as error:
+        return (f'auto-merge could not be checked ({error}); '
+                f'merge {revert_url} for a human')
+    if allow not in (True, 'true'):
+        return (f'auto-merge is not allowed for this repository; '
+                f'merge {revert_url} for a human')
+    try:
+        gh('pr', 'merge', str(revert_pr), '--repo', repo, '--squash', '--auto')
+    except Exception as error:
+        return (f'auto-merge could not be enabled ({error}); '
+                f'merge {revert_url} for a human')
+    return f'auto-merge is enabled for {revert_url}'
+
+
+def comment_pr(repo: str, pr: int, body: str) -> None:
+    gh('pr', 'comment', str(pr), '--repo', repo, '--body', body)
+
+
+def comment_original(repo: str, target: dict, payload: dict, note: str,
+                     marker: str | None = None) -> None:
+    """Tell the original PR and its closing issue what happened."""
+    lines = [
+        note,
+        '',
+        f'Signal `{payload["signal_id"]}` from `{payload["source"]}`: '
+        f'{payload["reason"]}',
+    ]
+    if marker:
+        lines.extend(['', marker])
+    body = '\n'.join(lines)
+    comment_pr(repo, target['pr'], body)
+    if target.get('issue'):
+        gh('issue', 'comment', str(target['issue']), '--repo', repo,
+           '--body', body)
+
+
+def revert() -> int:
+    """Read the signal, revert the canary merge, and write the receipt."""
+    repo = os.environ['REPO']
+    default_branch = os.environ.get('DEFAULT_BRANCH') or 'main'
+    event_name = os.environ.get('GITHUB_EVENT_NAME', '')
+    receipt_path = Path(os.environ.get('RECEIPT_FILE')
+                        or '/tmp/loop-revert-receipt.json')
+    payload: dict | None = None
+    target: dict | None = None
+
+    def finish(doc: dict, code: int) -> int:
+        write_receipt(receipt_path, doc)
+        if doc['action'] in ('refused', 'conflict'):
+            print(f'::error::{doc["reason"]}')
+        return code
+
+    try:
+        payload = read_event(event_name, repo)
+        target = load_target(repo, payload, default_branch)
+    except Refusal as error:
+        if error.comment and payload:
+            try:
+                comment_pr(repo, payload['pr'],
+                           f'Canary revert refused: {error.reason}')
+            except Exception:
+                pass
+        partial = {'pr': payload['pr']} if error.comment and payload else None
+        return finish(make_receipt(payload, partial, 'refused',
+                                   reason=error.reason), 1)
+    except Exception as error:
+        return finish(make_receipt(payload, None, 'refused',
+                                   reason=str(error)), 1)
+
+    branch = f'agentsmarket/revert-pr-{target["pr"]}'
+    try:
+        existing = existing_revert(repo, branch)
+        if existing:
+            number = existing['number']
+            url = existing.get('url') or branch
+            marker = comment_marker(target['pr'], number)
+            if not already_commented(repo, target['pr'], marker):
+                comment_original(repo, target, payload,
+                                 f'The canary merge was already reverted: {url}',
+                                 marker)
+            return finish(make_receipt(
+                payload, target, 'already',
+                revert={'pr': number, 'branch': branch, 'sha': None}), 0)
+
+        sha, conflict = revert_commit(
+            target['merge_sha'], target['pr'], target['title'],
+            default_branch, branch)
+        if conflict is not None:
+            comment_original(
+                repo, target, payload,
+                'The canary revert needs a human: the revert conflicts with '
+                f'the default branch ({conflict})')
+            return finish(make_receipt(payload, target, 'conflict',
+                                       reason=conflict), 1)
+
+        push_branch(repo, branch)
+        revert_pr, revert_url = open_revert_pr(
+            repo, branch, default_branch, target, payload)
+        note = enable_auto_merge(repo, revert_pr, revert_url)
+        marker = comment_marker(target['pr'], revert_pr)
+        comment_original(repo, target, payload, note, marker)
+        return finish(make_receipt(
+            payload, target, 'reverted',
+            revert={'pr': revert_pr, 'branch': branch, 'sha': sha}), 0)
+    except Exception as error:
+        return finish(make_receipt(payload, target, 'refused',
+                                   reason=str(error)), 1)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2 or argv[1] != 'revert':
+        print('usage: loop-revert.py revert', file=sys.stderr)
+        return 2
+    return revert()
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv))
