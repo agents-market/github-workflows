@@ -46,7 +46,7 @@ jobs:
     outputs:
       pr_ready: ${{ steps.fix.outputs.pr_ready }}
       branch: ${{ steps.fix.outputs.branch }}
-      reason: ${{ steps.fix.outputs.reason }}
+      reason: ${{ steps.fix.outputs.reason || steps.policy.outputs.reason }}
       # True when the issue was not a finding this loop filed, or the ceiling stopped the run: neither is a refusal, and neither is reported on the issue.
       skipped: ${{ steps.finding.outputs.skip == 'true' || steps.ceiling.outputs.skip == 'true' }}
       auto_merge: ${{ steps.policy.outputs.auto_merge }}

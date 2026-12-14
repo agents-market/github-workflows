@@ -373,6 +373,8 @@ paths:
     autonomy: canary
 """)
             os.environ['FINDING_PATH'] = f'{prefix}file.txt'
+            output = tmp / (prefix.rstrip('/').replace('.', 'dot') + '.out')
+            os.environ['GITHUB_OUTPUT'] = str(output)
             try:
                 try:
                     loop_fix.policy(root=root)
@@ -382,8 +384,13 @@ paths:
                 check(f'  canary is refused under {prefix}',
                       'canary' in raised and 'file.txt' in raised
                       and prefix in raised, raised)
+                written = output.read_text() if output.exists() else ''
+                check(f'  the refusal reason is a policy output under {prefix}',
+                      'reason=' in written and prefix in written
+                      and 'file.txt' in written, written)
             finally:
                 os.environ.pop('FINDING_PATH', None)
+                os.environ.pop('GITHUB_OUTPUT', None)
 
     @case('the propose rung is a rung, and it never merges')
     def _(tmp: Path) -> None:

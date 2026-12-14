@@ -305,8 +305,8 @@ def already_commented(repo: str, pr: int, marker: str) -> bool:
                for comment in (doc or {}).get('comments') or [])
 
 
-def revert_commit(merge_sha: str, pr: int, title: str, default_branch: str,
-                  branch: str) -> tuple[str | None, str | None]:
+def revert_commit(payload: dict, merge_sha: str, pr: int, title: str,
+                  default_branch: str, branch: str) -> tuple[str | None, str | None]:
     """Revert the merge commit on a branch from the default branch.
 
     Returns `(sha, None)` on success and `(None, reason)` on a conflict.
@@ -329,7 +329,14 @@ def revert_commit(merge_sha: str, pr: int, title: str, default_branch: str,
     git('config', 'user.name', 'github-actions[bot]')
     git('config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com')
     subject = f'revert(loop): #{pr} {title}'.strip()
-    body = f'Reverts #{pr}.\n\n<!-- agentsmarket-revert-pr:{pr} -->'
+    body = '\n'.join([
+        f'Reverts #{pr}.',
+        '',
+        f'Signal `{payload["signal_id"]}` from `{payload["source"]}`:',
+        payload['reason'],
+        '',
+        f'<!-- agentsmarket-revert-pr:{pr} -->',
+    ])
     git('commit', '-q', '-m', subject, '-m', body)
     return git('rev-parse', 'HEAD').stdout.strip(), None
 
@@ -456,7 +463,7 @@ def revert() -> int:
                 payload, target, 'already', revert=revert_state), 0)
 
         sha, conflict = revert_commit(
-            target['merge_sha'], target['pr'], target['title'],
+            payload, target['merge_sha'], target['pr'], target['title'],
             default_branch, branch)
         if conflict is not None:
             try:

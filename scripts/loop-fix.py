@@ -417,9 +417,10 @@ def policy(root: Path | None = None, path: Path | None = None) -> dict:
                            if finding_path == prefix.rstrip('/')
                            or finding_path.startswith(prefix)), '')
             if denied:
-                raise SystemExit(
-                    f'::error::autonomy canary is refused for {finding_path!r}: '
-                    f'{denied!r} is a path the gate will not patch')
+                message = (f'autonomy canary is refused for {finding_path!r}: '
+                           f'{denied!r} is a path the gate will not patch')
+                emit_plain('reason', message)
+                raise SystemExit(f'::error::{message}')
         out['autonomy'] = rung
         out['path_rule'] = rule
         print(f"policy: {path.relative_to(root)} — autonomy {rung}"
