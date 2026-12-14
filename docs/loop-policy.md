@@ -108,6 +108,7 @@ next review asks instead.
 | `propose` | the policy marked this path as one where a human decides: the model writes the proposal — the problem, at least two options, the cost, the risk, the acceptance criteria and what would prove it wrong — and the loop files it as an issue. No pull request opens, and the path never merges. |
 | `patch` | the workflow opens a draft pull request whose new test fails before the fix and passes after it. |
 | `merge` | `auto_merge` is on AND the repository allows auto-merge: the draft is marked ready and merges when the checks pass. If the repository does not allow it, the run says so in the issue and leaves the pull request for a human; it does not fail. |
+| `canary` | merge-class like `merge` on an explicitly low-risk path, plus the automatic revert when a production signal fires (see "Canary and the revert path"). `manual` and `propose` stay floors; refused on `.git/`, `.github/`, `.agentsmarket/`. |
 | `release` | a separate workflow; the fix half never tags or publishes. |
 
 The review is called explicitly: a pull request opened by `GITHUB_TOKEN` does
@@ -225,7 +226,7 @@ The optional variables, and what they do:
 | `LAZY_FIX_TEST_GLOB` | `(^\|/)tests?/\|(^\|/)__tests__/` | the regex a new test path must match to run |
 | `LAZY_FIX_REQUIRE_TEST` | `true` | `false` lets a fix with no test become a pull request — for a docs or workflow repository |
 | `LAZY_FIX_MAX_OPEN_PRS` | `3` | the ceiling on open fix pull requests, `0` = unlimited |
-| `LAZY_FIX_AUTO_MERGE` | unset | `true` lets an issue-triggered run enable auto-merge; a manual dispatch's `auto_merge` input wins when it is true, and `autonomy: merge` in loop.yaml does the same |
+| `LAZY_FIX_AUTO_MERGE` | unset | `true` lets an issue-triggered run enable auto-merge; a manual dispatch's `auto_merge` input wins when it is true, and `autonomy: merge` or `canary` in loop.yaml does the same |
 | `LAZY_FIX_REPO_CONTEXT` | empty | what the project is and the conventions to follow |
 | `LAZY_FIX_CI_WORKFLOW` | empty | the workflow file (e.g. `ci.yml`) dispatched on the fix branch after the draft opens: a `GITHUB_TOKEN` pull request does not trigger `pull_request`, so the repository's own CI needs this; the workflow must declare `workflow_dispatch` |
 | `LAZY_FIX_PROVIDER` | `minimax` | `minimax`, `openrouter` or `opencode`; `opencode` is the Go gateway (`/inference/go`) |
@@ -253,14 +254,17 @@ version: 2
 #   issue    one issue per finding; a human triages
 #   patch    one draft pull request per issue (default)
 #   merge    mark it ready and enable auto-merge when the repository allows it
+#   canary   merge-class on a low-risk path, plus auto-revert on a signal
 #   manual   a draft only: the loop never merges this one, whatever else says
 #   release  a separate workflow; ai-issue-fix never tags or publishes
-# `canary` is reserved by #6 and refused until its machinery exists.
 autonomy: patch
 
 # Version 2: the rung may depend on the file the finding points at. Rules are
 # read top to bottom and the last match wins: write the general rules first.
 paths:
+  # A low-risk path that may merge and be reverted by a production signal.
+  # - when: 'src/utils/**'
+  #   autonomy: canary
   - when: 'docs/**|*.md|tests/**'
     autonomy: merge
   - when: 'src/**'
@@ -340,12 +344,91 @@ everywhere. Version 2 adds `paths:`.
   assertion — it passes on the old code too. A matching `paths:` rule is the
   repository speaking and wins, so a broad `src/**` sends test findings to
   `patch` unless a later test rule names `propose` (see the example above).
-- `canary` is reserved by #6 and refused until its machinery exists. A policy
-  that names one fails in the job that reads the policy, before the model runs.
+- `canary` is merge-class like `merge`: the draft is marked ready and
+  auto-merge is enabled. The receipt records `autonomy.rung: canary`. It
+  cannot override the `manual` or `propose` floors, and the policy reader
+  refuses `canary` under `.git/`, `.github/` and `.agentsmarket/` before the
+  model runs.
 
 A version 1 file behaves exactly as before. `paths:` without `version: 2` is
 an error, not an ignored block: a policy that silently does nothing is worse
 than one that refuses to load.
+
+## Canary and the revert path
+
+`canary` is two halves: the merge side above, and a separate signal-driven
+revert workflow. Without the revert half the rung is only `merge` under
+another name, so the two ship together. The kill criterion for a production
+path is ten merged loop patches that a human has read; `web3eco/blockchain`
+stays on `patch` until it reaches ten.
+
+### The signal
+
+A monitor sends a `repository_dispatch` of type `loop-canary-signal`; a
+manual `workflow_dispatch` fires the same payload for a test or an incident.
+The caller owns the trigger (a reusable workflow has no triggers of its own)
+and passes no `with:` values: the script reads the event JSON from
+`GITHUB_EVENT_PATH`.
+
+Payload fields:
+
+| Field | Required | Meaning |
+|---|---|---|
+| `schema` | yes | `1`; another value is refused. |
+| `pr` | yes | Number of the merged loop pull request to revert. |
+| `reason` | yes | Non-empty text for the comment and receipt. |
+| `source` | yes | Non-empty name of the monitor or person that fired it. |
+| `signal_id` | yes | Non-empty unique id for traceability. |
+| `merged_sha` | no | Full 40-hex merge commit; when present it must equal the PR's `merge_commit_sha`. |
+| `repo` | no | When present it must equal the repository running the workflow. |
+
+Caller workflow in the consumer repository, pinned to the shared-actions
+release:
+
+```yaml
+name: Loop Canary Revert
+
+on:
+  repository_dispatch:
+    types: [loop-canary-signal]
+  workflow_dispatch:
+    inputs:
+      pr: {required: true, type: string}
+      reason: {required: true, type: string}
+      source: {required: true, type: string}
+      signal_id: {required: true, type: string}
+      merged_sha: {required: false, type: string}
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: read
+
+jobs:
+  revert:
+    uses: web3eco/shared-actions/.github/workflows/loop-canary-revert.yml@<SHA> # vX.Y.Z
+```
+
+### What the revert does
+
+- Validates the payload and loads the PR. Only a merged loop PR whose body
+  carries the loop marker and the gate's single loop receipt with
+  `autonomy.rung == "canary"` can be reverted; a mismatch in `merged_sha` is
+  refused. A known loop PR refusal is commented on that PR; a human PR, an
+  unknown PR or a malformed payload is not.
+- Revert branch is `agentsmarket/revert-pr-<pr>`. If a revert PR already
+  exists (open or merged), the run records `already` and does not revert
+  again; the `<!-- agentsmarket-revert:<pr>:<revert-pr> -->` marker keeps
+  duplicate signals from repeating the comment.
+- Reverts the merge commit (`-m 1` when it has two parents); a conflict
+  leaves the tree clean, comments the original PR that a human is needed,
+  and fails the run.
+- Opens a non-draft revert PR (`Reverts #<pr>`) and enables auto-merge with
+  `--squash --auto` when the repository allows auto-merge. If it does not,
+  the revert PR stays open and the comment says a human must merge it.
+- Comments the original PR and the issue its `Closes #N` names, and uploads
+  `loop-revert-receipt.json` as an artifact on every exit path.
 
 ## A path that is decided by a human
 

@@ -113,6 +113,11 @@ jobs:
       - name: The fix half keeps the rules it had inline
         run: python3 scripts/check-loop-fix.py
 
+      # The canary revert is a signal-driven write job: payload, receipt
+      # and target validation are checked without a network or a token.
+      - name: The canary revert keeps its rules
+        run: python3 scripts/check-loop-revert.py
+
       # The review half moved out of `lazy-review-daily.yml` into
       # `scripts/loop-review.py`: the model, the run, the summary and the
       # dispatch. The answer is the last JSON object in the pipeline's output,
