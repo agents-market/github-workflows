@@ -10,6 +10,7 @@ rules are checked here, one case each.
 """
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import os
@@ -462,6 +463,96 @@ def main() -> int:
               code == 1 and receipt['action'] == 'refused'
               and receipt['target'] is None and fake.calls == [],
               f'{fake.calls} {receipt}')
+
+        # final-review fixes: private fetch auth, token redaction,
+        # post-creation failures and closed-unmerged revert PRs
+        saved_env = dict(os.environ)
+        os.environ['GH_TOKEN'] = 'secret-token-123'
+        try:
+            env = loop_revert.git_env()
+            encoded = env.get('GIT_CONFIG_VALUE_0', '').split('basic ')[-1]
+            decoded = base64.b64decode(encoded).decode() if encoded else ''
+            check('git calls carry an auth header for a private origin',
+                  env.get('GIT_CONFIG_KEY_0') == 'http.https://github.com/.extraheader'
+                  and decoded == 'x-access-token:secret-token-123', str(env))
+
+            saved_run = loop_revert.subprocess.run
+            captured: dict = {}
+
+            def capture(cmd, **kwargs):
+                captured.update(kwargs.get('env') or {})
+                return subprocess.CompletedProcess(cmd, 0, '', '')
+
+            loop_revert.subprocess.run = capture
+            try:
+                loop_revert.git('status')
+            finally:
+                loop_revert.subprocess.run = saved_run
+            check('  the git subprocess receives that env',
+                  captured.get('GIT_CONFIG_KEY_0') == 'http.https://github.com/.extraheader'
+                  and captured.get('GIT_CONFIG_VALUE_0') == env.get('GIT_CONFIG_VALUE_0'),
+                  str(captured))
+
+            def fail_with_token(cmd, **kwargs):
+                return subprocess.CompletedProcess(
+                    cmd, 1, '',
+                    "fatal: Authentication failed for "
+                    "'https://x-access-token:secret-token-123@github.com/o/r.git'")
+
+            loop_revert.subprocess.run = fail_with_token
+            try:
+                try:
+                    loop_revert.git('fetch', 'origin')
+                    message = ''
+                except Exception as error:
+                    message = str(error)
+            finally:
+                loop_revert.subprocess.run = saved_run
+            check('a failing git call redacts the token from its error',
+                  'secret-token-123' not in message and '***' in message,
+                  message)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
+
+        class FailingIssueCommentGh(FakeGh):
+            def gh(self, *args, check=True):
+                if args[:2] == ('issue', 'comment'):
+                    raise RuntimeError('the issue is locked')
+                return super().gh(*args, check=check)
+
+        work, change = make_git_repo(tmp / 'comment-failure')
+        fake = FailingIssueCommentGh(pr_doc(merge_commit_sha=change))
+        code, receipt = invoke_revert(work, fake, payload(merged_sha=change))
+        check('a comment failure after the revert PR keeps the revert receipt',
+              code == 0 and receipt['action'] == 'reverted'
+              and receipt['revert']['pr'] == 124, f'{code} {receipt}')
+
+        class FailingCreateGh(FakeGh):
+            def gh(self, *args, check=True):
+                if args[:2] == ('pr', 'create'):
+                    raise RuntimeError('the pull request could not be created')
+                return super().gh(*args, check=check)
+
+        work, change = make_git_repo(tmp / 'create-failure')
+        fake = FailingCreateGh(pr_doc(merge_commit_sha=change))
+        code, receipt = invoke_revert(work, fake, payload(merged_sha=change))
+        check('a failure after push still records the branch in the receipt',
+              code == 1 and receipt['action'] == 'refused'
+              and receipt['revert'] is not None
+              and receipt['revert']['branch'] == 'agentsmarket/revert-pr-123'
+              and bool(receipt['revert']['sha']), f'{code} {receipt}')
+
+        work, change = make_git_repo(tmp / 'closed-unmerged')
+        closed = [{'number': 124, 'state': 'CLOSED',
+                   'url': 'https://github.com/o/r/pull/124', 'mergedAt': None}]
+        fake = FakeGh(pr_doc(merge_commit_sha=change), existing=closed)
+        code, receipt = invoke_revert(work, fake, payload(merged_sha=change))
+        calls = [' '.join(call) for call in fake.calls]
+        check('a closed unmerged revert PR is not treated as already reverted',
+              code == 0 and receipt['action'] == 'reverted'
+              and any('pr create' in call for call in calls),
+              f'{code} {receipt} {calls}')
 
     print(f'\n{failures} failures')
     return 1 if failures else 0
