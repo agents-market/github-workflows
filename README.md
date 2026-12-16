@@ -96,6 +96,16 @@ are as current as the last download. `--json` prints the same summary as one
 object, and [`scripts/check-loop-stats.py`](scripts/check-loop-stats.py) is
 what CI runs against the arithmetic.
 
+[`scripts/loop-yield.py`](scripts/loop-yield.py) measures the gate's claim on
+merged pull requests the loop did not write: each changed unit test file must
+pass on the PR head and is then run with every non-test file reverted to the
+PR base, its failure classed by the gate's own `classify_red`. It works on a
+disposable clone (`--repo-dir`), takes the test runner as a command template,
+and writes one JSON row per PR; the results are published in
+[`agents-market/loop`'s `docs/yield.md`](https://github.com/agents-market/loop/blob/main/docs/yield.md).
+[`scripts/check-loop-yield.py`](scripts/check-loop-yield.py) is what CI runs
+against its selection and arithmetic, without a repository or Jest.
+
 ## What's here
 
 ### `pipelines/` — canonical pipelines

@@ -134,6 +134,13 @@ jobs:
       - name: The receipt stats count what the gate writes
         run: python3 scripts/check-loop-stats.py
 
+      # The yield harness measures the gate's claim on merged pull requests
+      # this loop did not write. Its arithmetic and test selection fail the
+      # same quiet way the stats did, and its red classes must be the gate's
+      # own classify_red, not a second copy. No repository or Jest needed.
+      - name: The yield harness counts only what it measured
+        run: python3 scripts/check-loop-yield.py
+
       # The review's verdict is what the loop's second gate reads, and the code
       # that produces it lives in a workflow file: nothing runs it until GitHub
       # does, and a real review costs a model call. This takes the python out
