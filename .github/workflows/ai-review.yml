@@ -166,8 +166,21 @@ permissions:
 jobs:
   review:
     name: ${{ matrix.pipeline.label }}
-    runs-on: ubuntu-latest
+    # The caller decides the machine. In a reusable workflow `vars` resolves
+    # against the caller's repository, so a consumer that has not opted in by
+    # setting SELF_HOSTED=true keeps ubuntu-latest unchanged. A private
+    # repository whose GitHub-hosted minutes are blocked sets the variable and
+    # routes both review jobs to its own runner instead of failing before the
+    # first step with a billing annotation.
+    runs-on: ${{ vars.SELF_HOSTED == 'true' && fromJSON('["self-hosted","Linux","X64"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
+    env:
+      # A self-hosted runner already has an identity, and it is not this
+      # workflow's to read or replace: `agentsmarket init` refuses when a key
+      # is already there, and an existing operator key is not the throwaway
+      # this run mints. The identity lives outside the checkout and outside
+      # the operator's HOME, as in the loop workflows.
+      XDG_CONFIG_HOME: ${{ github.workspace }}/../review-config
     outputs:
       # How many pipelines this run asked for. Every matrix job writes the
       # same number, so the matrix's outputs collapse to it safely, and the
@@ -229,10 +242,14 @@ jobs:
       - name: Mint throwaway agent identity
         run: |
           set -euo pipefail
-          mkdir -p ~/.config/agentsmarket
-          chmod 700 ~/.config/agentsmarket
-          agentsmarket init
-          chmod 600 ~/.config/agentsmarket/agent.key
+          mkdir -p "$XDG_CONFIG_HOME/agentsmarket"
+          chmod 700 "$XDG_CONFIG_HOME/agentsmarket"
+          # The same directory survives between runs on a self-hosted runner;
+          # `init` exits 1 on an existing identity, which is one already minted.
+          if [ ! -f "$XDG_CONFIG_HOME/agentsmarket/config.json" ]; then
+            agentsmarket init
+          fi
+          chmod 600 "$XDG_CONFIG_HOME/agentsmarket/agent.key"
 
       # No version by default. We publish the pipelines, we can publish a fix
       # within minutes, and a pin here means this repository reviews itself with
@@ -358,9 +375,12 @@ jobs:
             [ -n "$D" ] || D="(empty diff)"
             FULL="$D"
           fi
-          printf '%s' "${FULL:0:48000}" > /tmp/d.txt
+          # The runner's own directory, not /tmp: two matrix jobs on one
+          # self-hosted machine must not write the same name.
+          DIFF_FILE="$RUNNER_TEMP/d.txt"
+          printf '%s' "${FULL:0:48000}" > "$DIFF_FILE"
           FILES_TOTAL=$(printf '%s' "$FULL" | grep -c '^diff --git ' || true)
-          FILES_REVIEWED=$(grep -c '^diff --git ' /tmp/d.txt || true)
+          FILES_REVIEWED=$(grep -c '^diff --git ' "$DIFF_FILE" || true)
           TRUNCATED=false
           if [ "${#FULL}" -gt 48000 ]; then TRUNCATED=true; fi
           {
@@ -370,7 +390,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           python3 -c "
           import json, os
-          d = open('/tmp/d.txt', encoding='utf-8', errors='replace').read()
+          d = open(os.environ['RUNNER_TEMP'] + '/d.txt', encoding='utf-8', errors='replace').read()
           p = {'code_diff': d, 'language': 'generic',
                'focus_area': os.environ['FOCUS'],
                'severity_threshold': os.environ['SEVERITY'],
@@ -980,7 +1000,9 @@ jobs:
     # run is not a gate. Everywhere else the aggregation failing is the
     # point — a review that did not complete must not read as a clean one.
     continue-on-error: ${{ inputs.advisory == 'true' || github.event_name == 'push' }}
-    runs-on: ubuntu-latest
+    # Same rule as the review job: the caller's SELF_HOSTED variable decides,
+    # and a consumer without it keeps ubuntu-latest.
+    runs-on: ${{ vars.SELF_HOSTED == 'true' && fromJSON('["self-hosted","Linux","X64"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       status: ${{ steps.aggregate.outputs.status }}
