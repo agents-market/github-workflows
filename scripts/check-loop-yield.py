@@ -39,6 +39,7 @@ def main() -> int:
     changed = [
         ('modified', 'client/src/a.test.tsx'),
         ('added', 'client/src/b.test.ts'),
+        ('added', 'client/src/b.spec.ts'),
         ('added', 'server/src/c.test.ts'),
         ('added', 'e2e/tests/d.test.ts'),
         ('modified', 'client/src/fixture.ts'),
@@ -47,7 +48,8 @@ def main() -> int:
     ]
     tests = loop_yield.select_test_files(changed, only_prefix='client/')
     check('selects changed client unit tests, deduplicated and sorted',
-          tests == ['client/src/a.test.tsx', 'client/src/b.test.ts'])
+          tests == ['client/src/a.test.tsx', 'client/src/b.spec.ts',
+                    'client/src/b.test.ts'])
     check('e2e, removed, non-test and other-project files are not selected',
           all(not t.startswith(('e2e/', 'server/')) and 'fixture' not in t
               and 'old' not in t for t in tests))
@@ -77,6 +79,23 @@ def main() -> int:
           and by['client/src/c.test.ts'] == (True, 'build'))
     check('a suite missing from Jest output is unknown, not green',
           by['client/src/missing.test.ts'] == (True, 'unknown'))
+
+    vitest_payload = {
+        'testResults': [{
+            'name': '/tmp/repo/client/src/v.spec.ts',
+            'status': 'failed',
+            'message': '',
+            'assertionResults': [{
+                'status': 'failed',
+                'failureMessages': ['AssertionError: expected 1 to equal 2'],
+            }],
+        }],
+    }
+    vitest_rows = loop_yield.classify_suites(
+        vitest_payload, ['client/src/v.spec.ts'], classify)
+    check('Vitest empty suite message falls back to assertion failures',
+          vitest_rows == [{'test': 'client/src/v.spec.ts', 'red': True,
+                           'class': 'assertion'}])
 
     summary = loop_yield.summarize([
         {'repo': 'x/y', 'pr': 1, 'green_on_head': True, 'results': rows},

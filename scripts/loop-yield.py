@@ -45,7 +45,7 @@ from pathlib import Path
 # Paths that hold no unit tests the gate would run, or tests that need a
 # browser and a running application.
 EXCLUDED_PREFIXES = ('e2e/', '.claude/', 'wiki/', 'docs/', 'plan/')
-TEST_GLOB = r'\.test\.tsx?$'
+TEST_GLOB = r'\.(test|spec)\.tsx?$'
 
 
 def select_test_files(changed, test_re=TEST_GLOB, only_prefix=None):
@@ -62,6 +62,17 @@ def select_test_files(changed, test_re=TEST_GLOB, only_prefix=None):
         if pattern.search(path):
             tests.append(path)
     return sorted(set(tests))
+
+
+def suite_message(result):
+    """The suite's failure text; Vitest leaves `message` empty and puts it on assertions."""
+    message = result.get('message') or ''
+    if message:
+        return message
+    messages = []
+    for assertion in result.get('assertionResults') or []:
+        messages.extend(assertion.get('failureMessages') or [])
+    return '\n'.join(messages)
 
 
 def classify_suites(payload, tests, classify):
@@ -87,7 +98,7 @@ def classify_suites(payload, tests, classify):
             rows.append({
                 'test': test,
                 'red': True,
-                'class': classify(result.get('message') or ''),
+                'class': classify(suite_message(result)),
             })
     return rows
 
