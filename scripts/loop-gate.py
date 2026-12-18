@@ -78,7 +78,7 @@ LEAKED = (
 BUILD_MARKERS = (
     'SyntaxError', 'ModuleNotFoundError', 'ImportError', 'IndentationError',
     'Cannot find module', 'MODULE_NOT_FOUND', 'ERR_MODULE_NOT_FOUND',
-    'Test suite failed to run', 'No test suite found', 'Failed to load',
+    'Failed to resolve import', 'Test suite failed to run', 'No test suite found', 'Failed to load',
     'error TS', 'Unexpected token', 'Unexpected end of input',
     'ERROR collecting', 'errors during collection', 'cannot import name',
     'build failed', '[build failed]', 'could not compile',
@@ -378,6 +378,10 @@ def main() -> int:
                 'require_test': REQUIRE_TEST,
             }),
         )
+    # Names the test on a refusal too: the receipt is how the comment on the
+    # issue names which test the gate refused, not only why.
+    receipt['test']['path'] = test_rel or next(
+        (rel for rel, _, _ in spans if is_test(rel)), None)
 
     run_env = dict(os.environ)
     # A self-hosted /tmp is often a small tmpfs: a pnpm install fills it and
@@ -436,12 +440,15 @@ def main() -> int:
         if TEST_FAILURE == 'assertion' and red_class != 'assertion':
             # "the old code never ran" is only true of a build failure: a
             # `runtime` red ran the old code and stopped on its exception.
-            why = (
-                'the old code never ran' if red_class == 'build'
-                else 'the test stopped at the error instead of asserting the fix'
-            )
+            if red_class == 'build':
+                why = 'the old code never ran'
+            elif red_class == 'runtime':
+                why = 'the test stopped at the error instead of asserting the fix'
+            else:
+                why = 'the gate could not read the failure'
+            article = 'an' if red_class == 'unknown' else 'a'
             fail(
-                f'the test fails on the old code with a {red_class} error, not an assertion — '
+                f'the test fails on the old code with {article} {red_class} error, not an assertion — '
                 f'{why}, so the failure proves nothing',
                 output[-4000:],
             )
@@ -459,8 +466,6 @@ def main() -> int:
         'sha256': patch_hash,
         'bytes': len(diff.encode()),
     }
-    receipt['test']['path'] = test_rel or next(
-        (rel for rel, _, _ in spans if is_test(rel)), None)
     receipt['gate']['result'] = 'pass'
 
     title = f"fix: {finding.get('title', 'a review finding')}"[:72]
@@ -514,7 +519,14 @@ def fail(reason: str, detail: str = ''):
     comment is the only thing a human reads: it has to name what failed.
     """
     revert()
-    FAILURE_FILE.write_text(json.dumps({'reason': reason, 'detail': detail[:4000]}))
+    FAILURE_FILE.write_text(json.dumps({
+        'reason': reason,
+        'detail': detail[:4000],
+        # The failing tests, in the runner's own words. The comment on the
+        # issue names them beside the class so the reader knows which test
+        # to change without opening the run log.
+        'tests': failing_tests(detail),
+    }))
     receipt['gate']['result'] = 'fail'
     receipt['gate']['reason'] = reason
     write_receipt()

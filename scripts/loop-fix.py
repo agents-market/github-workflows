@@ -1067,26 +1067,81 @@ def has_answer(text: str) -> bool:
             return True
 
 
+# What would prove the fix, by the gate's own red class. The class is in the
+# receipt, not in the gate's reason: the reason is the same string on every
+# refusal so the stats can count it, and the class differs per test.
+PROOF_NEEDED = {
+    'build': 'the test has to run on the old code and fail on an assertion '
+             'about the fixed behaviour, not on an import or compile error',
+    'runtime': 'the test has to check the fixed result and fail on that '
+               'assertion, not on the error the old code raised',
+    'unknown': 'the test has to fail on an assertion that names the fixed '
+               'behaviour; the gate could not read the red run as one',
+    'green': 'the test has to fail on the old code and pass on the patch',
+}
+
+# The refusals a red run on the old code produces. What a patch proved or did
+# not is about the old tree; the other refusals are about the patch itself.
+OLD_CODE_REFUSALS = (
+    'the test fails on the old code with ',
+    'the test passes on the old code too',
+)
+
+
+def refusal_advice(reason: str, failure: dict) -> str:
+    """Which test and class the gate refused, and what would prove the fix.
+
+    The gate's reason is one stable sentence per rule so the stats can count
+    refusals; the reader of the issue needs beside it which test the gate
+    ran, which class of red run it saw, and what a test that proves the fix
+    would have done instead.
+    """
+    if not reason.startswith(OLD_CODE_REFUSALS):
+        return ''
+    try:
+        receipt = json.loads(RECEIPT_FILE.read_text())
+        red = receipt['gate']['red']
+    except (OSError, ValueError, KeyError, TypeError):
+        return ''
+    klass = str(red.get('class') or '')
+    if not klass and red.get('exit') == 0:
+        klass = 'green'
+    needed = PROOF_NEEDED.get(klass)
+    if not needed:
+        return ''
+    parts = [f'Class: {klass}.']
+    test = (receipt.get('test') or {}).get('path')
+    if test:
+        parts.append(f'Test: {test}.')
+    names = failure.get('tests')
+    if isinstance(names, list) and names:
+        parts.append('Failing: ' + '; '.join(str(name) for name in names[:3]) + '.')
+    parts.append(f'What would prove the fix: {needed}.')
+    return ' '.join(parts)
+
+
 def failure_reason() -> str:
     """Why the gate said no, or the fallback the workflow used.
 
     The refusal travels to the next attempt as text in the issue comment, so
-    it carries the one line of test output that says what broke. A reason
-    that names only the test sends the second attempt back to the same
-    mistake: the first one failed on `ReferenceError: logger is not defined`,
-    and the next one did not know it.
+    it carries the one line of test output that says what broke, and for a
+    red run on the old code, the class and the test the gate refused and
+    what would prove the fix. A reason that names only the test sends the
+    second attempt back to the same mistake: the first one failed on
+    `ReferenceError: logger is not defined`, and the next one did not know it.
     """
     try:
-        receipt = json.loads(FAILURE_FILE.read_text())
-        reason = receipt['reason']
-        detail = str(receipt.get('detail') or '')
-    except (OSError, ValueError, KeyError):
+        failure = json.loads(FAILURE_FILE.read_text())
+        reason = str(failure['reason'])
+        detail = str(failure.get('detail') or '')
+    except (OSError, ValueError, KeyError, TypeError):
         return 'no usable patch after two attempts'
     match = ERROR_LINE.search(detail)
-    if not match:
-        return reason
-    line = ' '.join(match.group(0).split())
-    return f'{reason} — {line[:240]}'
+    if match:
+        line = ' '.join(match.group(0).split())
+        reason = f'{reason} — {line[:240]}'
+    advice = refusal_advice(reason, failure)
+    return f'{reason}\n\n{advice}' if advice else reason
 
 
 def patch_manifest(finding: dict, root: Path | None = None) -> dict:
@@ -1760,6 +1815,11 @@ def issue_comments(repo: str, issue: str) -> list[dict]:
         return []
 
 
+def quote_block(text: str) -> str:
+    """Markdown blockquote of a reason that may span a paragraph."""
+    return '\n'.join(f'> {line}' if line else '>' for line in text.splitlines())
+
+
 def explain_text(reason: str, existing: str, run_url: str) -> str:
     """The comment on the issue when no pull request was opened."""
     # The marker is how the next attempt finds this refusal among the
@@ -1768,14 +1828,14 @@ def explain_text(reason: str, existing: str, run_url: str) -> str:
     if existing:
         return (
             'The loop tried to fix this finding and stopped:\n\n'
-            f'> {reason}\n\n'
+            f'{quote_block(reason)}\n\n'
             'No new patch was pushed. The earlier draft for this finding is still '
             f'open and unchanged: {existing}\n\n'
             f'The run is at {run_url}.' + marker
         )
     return (
         'The loop tried to fix this finding and stopped:\n\n'
-        f'> {reason}\n\n'
+        f'{quote_block(reason)}\n\n'
         f'Nothing was pushed. The run is at {run_url}.' + marker
     )
 

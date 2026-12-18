@@ -88,6 +88,28 @@ the old code: the second attempt is told the test proved nothing and has to
 write one that fails before the fix. A stale finding and a path a human
 decides need a decision, and a second attempt would repeat the first.
 
+### What a refusal names
+
+The comment the loop leaves on the issue is for a human who has to decide
+whether to write the test the model could not. It quotes the gate's reason,
+the one line of the runner's output that failed (for example
+`ReferenceError: logger is not defined`), and for a red run on the old code:
+
+- **the class** the gate gave that run — `build` (the test never ran: an
+  import, syntax or collection error), `runtime` (the old code raised before
+  the test asserted the fix), `unknown` (the gate could not read the failure),
+  or `green` (the test passed on the old code too);
+- **the test** the gate ran, and any failing test names the runner printed;
+- **what would prove the fix** — for each class, what the test has to do
+  instead (for `build`, run on the old code and fail on an assertion about
+  the fixed behaviour; for `green`, fail on the old code and pass on the
+  patch).
+
+The gate's own reason stays one fixed sentence per rule so `loop-stats.py`
+can count refusals; the class and the test come from the receipt the gate
+writes beside it, and the advice is added when the refusal is reported — the
+gate itself is not weakened.
+
 ### The queue under the ceiling
 
 The review dispatches the findings it just filed first, then the ones still
