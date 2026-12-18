@@ -382,6 +382,35 @@ def main() -> int:
               text)
         check('  the receipt names the build class',
               json.loads(receipt.read_text())['gate']['red']['class'] == 'build')
+        data = json.loads(receipt.read_text())
+        check('  the receipt names the test even on a refusal',
+              (data.get('test') or {}).get('path') == 'tests/test_discount.py',
+              json.dumps(data.get('test')))
+
+    @case('classifies a Vite Failed to resolve import on the old code as build')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        # The test passes on the patch and fails on the old tree with Vite's
+        # unresolved-import message, which is how Vitest reports a module
+        # that the patch added. It is a build failure: the test never ran.
+        command = ('sh -c \'grep -q "0.9" calc.py && exit 0; '
+                   'echo "Failed to resolve import ../src/discount from '
+                   'tests/discount.test.ts"; exit 1\'')
+        done, failure, receipt, _ = run_gate(
+            repo,
+            result(
+                [{'file': 'calc.py', 'old_snippet': 'return price',
+                  'new_snippet': 'return price * 0.9'}],
+                test_path='tests/test_discount.py', test_content=NEW_TEST,
+            ),
+            test_command=command,
+        )
+        data = json.loads(failure.read_text())
+        check('classifies a Vite Failed to resolve import on the old code as build',
+              done.returncode != 0 and 'with a build error' in data['reason']
+              and 'not an assertion' in data['reason'], json.dumps(data))
+        check('  the receipt names the build class',
+              json.loads(receipt.read_text())['gate']['red']['class'] == 'build')
 
     @case('refuses a crash on the old code — a crash is not an assertion')
     def _(tmp: Path) -> None:

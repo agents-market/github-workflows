@@ -827,6 +827,12 @@ paths:
               'the tests fail on the patch' in with_draft
               and 'the tests fail on the patch' in without
               and run in with_draft and run in without)
+        multiline = loop_fix.explain_text(
+            'the test passes on the old code too — it guards nothing\n\n'
+            'Class: green. Test: tests/a.test.ts.', '', run)
+        check('  a refusal with advice is quoted line by line',
+              '> the test passes on the old code too — it guards nothing\n>\n'
+              '> Class: green. Test: tests/a.test.ts.' in multiline, multiline)
 
     @case('a proposal is filed as an issue, and the finding is told about it')
     def _(tmp: Path) -> None:
@@ -929,6 +935,83 @@ paths:
         check('  no error line leaves the reason alone',
               reason == 'the tests fail on the patch: tests/a.test.ts > it fails',
               reason)
+
+    @case('a red run refused by class names the class, the test and the proof')
+    def _(tmp: Path) -> None:
+        failure = tmp / 'last-failure.json'
+        receipt = tmp / 'loop-receipt.json'
+        failure.write_text(json.dumps({
+            'reason': 'the test fails on the old code with a build error, not an '
+                      'assertion — the old code never ran, so the failure proves nothing',
+            'detail': 'Failed to resolve import ../src/discount from '
+                      'tests/discount.test.ts\n',
+            'tests': ['tests/discount.test.ts > DiscountTest > discount'],
+        }))
+        receipt.write_text(json.dumps({
+            'gate': {'red': {'exit': 1, 'class': 'build'}},
+            'test': {'path': 'tests/discount.test.ts'},
+        }))
+        saved = loop_fix.FAILURE_FILE, loop_fix.RECEIPT_FILE
+        loop_fix.FAILURE_FILE, loop_fix.RECEIPT_FILE = failure, receipt
+        try:
+            reason = loop_fix.failure_reason()
+        finally:
+            loop_fix.FAILURE_FILE, loop_fix.RECEIPT_FILE = saved
+        check('a red run refused by class names the class, the test and the proof',
+              'Class: build.' in reason
+              and 'Test: tests/discount.test.ts.' in reason
+              and 'Failing: tests/discount.test.ts > DiscountTest > discount.' in reason
+              and 'What would prove the fix: the test has to run on the old code '
+                  'and fail on an assertion about the fixed behaviour' in reason,
+              reason)
+
+    @case('a test green on the old code is refused with class green')
+    def _(tmp: Path) -> None:
+        failure = tmp / 'last-failure.json'
+        receipt = tmp / 'loop-receipt.json'
+        failure.write_text(json.dumps({
+            'reason': 'the test passes on the old code too — it guards nothing',
+            'detail': '',
+            'tests': [],
+        }))
+        receipt.write_text(json.dumps({
+            'gate': {'red': {'exit': 0, 'class': None}},
+            'test': {'path': 'tests/a.test.ts'},
+        }))
+        saved = loop_fix.FAILURE_FILE, loop_fix.RECEIPT_FILE
+        loop_fix.FAILURE_FILE, loop_fix.RECEIPT_FILE = failure, receipt
+        try:
+            reason = loop_fix.failure_reason()
+        finally:
+            loop_fix.FAILURE_FILE, loop_fix.RECEIPT_FILE = saved
+        check('a test green on the old code is refused with class green',
+              'Class: green.' in reason
+              and 'Test: tests/a.test.ts.' in reason
+              and 'the test has to fail on the old code and pass on the patch'
+              in reason, reason)
+
+    @case('a refusal that broke the suite carries no old-code class')
+    def _(tmp: Path) -> None:
+        failure = tmp / 'last-failure.json'
+        receipt = tmp / 'loop-receipt.json'
+        failure.write_text(json.dumps({
+            'reason': 'the tests fail on the patch: tests/a.test.ts > it fails',
+            'detail': 'AssertionError: expected 1 to be 2\n',
+            'tests': ['tests/a.test.ts > it fails'],
+        }))
+        receipt.write_text(json.dumps({
+            'gate': {'red': {'exit': None, 'class': None}},
+            'test': {'path': 'tests/a.test.ts'},
+        }))
+        saved = loop_fix.FAILURE_FILE, loop_fix.RECEIPT_FILE
+        loop_fix.FAILURE_FILE, loop_fix.RECEIPT_FILE = failure, receipt
+        try:
+            reason = loop_fix.failure_reason()
+        finally:
+            loop_fix.FAILURE_FILE, loop_fix.RECEIPT_FILE = saved
+        check('a refusal that broke the suite carries no old-code class',
+              'Class:' not in reason
+              and 'What would prove the fix' not in reason, reason)
 
     @case('the second attempt is shown the test the first one broke')
     def _(tmp: Path) -> None:
