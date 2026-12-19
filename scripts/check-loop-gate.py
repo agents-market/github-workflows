@@ -428,6 +428,77 @@ def main() -> int:
         check('  the receipt names the runtime class',
               json.loads(receipt.read_text())['gate']['red']['class'] == 'runtime')
 
+    @case('reads the Jest failure summary, not errors logged by passing tests')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp, extra={'check.sh': """\
+if grep -q "price \\* 0.9" calc.py; then exit 0; fi
+cat <<'EOF'
+PASS tests/other.test.ts
+  console.error
+    Error: DynamoDB down
+      at handler (src/other.ts:10:5)
+
+Summary of all failing tests
+FAIL tests/discount.test.ts
+  ● discount applies
+
+    expect(received).toBe(expected)
+    Expected: 90
+    Received: 100
+
+Tests: 1 failed
+EOF
+exit 1
+"""})
+        done, failure, receipt, _ = run_gate(
+            repo,
+            result(
+                [{'file': 'calc.py', 'old_snippet': 'return price',
+                  'new_snippet': 'return price * 0.9'}],
+                test_path='tests/test_discount.py', test_content=NEW_TEST,
+            ),
+            test_command='sh check.sh',
+        )
+        check('accepts an assertion failure after a passing suite logged an error',
+              done.returncode == 0, done.stdout + done.stderr)
+        check('  the receipt names the assertion class',
+              json.loads(receipt.read_text())['gate']['red']['class'] == 'assertion')
+
+    @case('still refuses a crash named in the Jest failure summary')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp, extra={'check.sh': """\
+if grep -q "price \\* 0.9" calc.py; then exit 0; fi
+cat <<'EOF'
+PASS tests/other.test.ts
+  console.error
+    Error: harmless
+
+Summary of all failing tests
+FAIL tests/discount.test.ts
+  ● discount applies
+
+    TypeError: Cannot read properties of undefined
+      at tests/discount.test.ts:8:20
+
+Tests: 1 failed
+EOF
+exit 1
+"""})
+        done, failure, receipt, _ = run_gate(
+            repo,
+            result(
+                [{'file': 'calc.py', 'old_snippet': 'return price',
+                  'new_snippet': 'return price * 0.9'}],
+                test_path='tests/test_discount.py', test_content=NEW_TEST,
+            ),
+            test_command='sh check.sh',
+        )
+        check('refuses a crash named in the Jest failure summary',
+              done.returncode != 0 and 'not an assertion' in reason(failure),
+              reason(failure))
+        check('  the receipt names the runtime class',
+              json.loads(receipt.read_text())['gate']['red']['class'] == 'runtime')
+
     @case('accepts a crash when the repository opts out with failure: exit')
     def _(tmp: Path) -> None:
         repo = make_repo(tmp, calc=BASE_CRASH)

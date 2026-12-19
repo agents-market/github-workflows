@@ -99,6 +99,7 @@ ASSERTION_MARKERS = (
     'expect(', 'toBe', 'toEqual', 'toStrictEqual', 'FAILED', 'FAIL:',
     '--- FAIL:', '✕', '×', 'not equal', 'deep equal',
 )
+JEST_SUMMARY = 'Summary of all failing tests'
 
 APPLIED: list[str] = []
 CREATED: list[str] = []
@@ -165,9 +166,15 @@ def classify_red(output: str) -> str:
     """
     if any(marker in output for marker in BUILD_MARKERS):
         return 'build'
-    if RUNTIME_MARKER.search(output):
+    # Jest prints console output from every suite, passing ones included,
+    # before "Summary of all failing tests". A passing test that exercises
+    # an error path logs `Error: ...`, which is not the new test crashing.
+    # Read the failure class from the summary when the runner has one.
+    summary_at = output.find(JEST_SUMMARY)
+    failed = output[summary_at:] if summary_at != -1 else output
+    if RUNTIME_MARKER.search(failed):
         return 'runtime'
-    if any(marker in output for marker in ASSERTION_MARKERS):
+    if any(marker in failed for marker in ASSERTION_MARKERS):
         return 'assertion'
     return 'unknown'
 
