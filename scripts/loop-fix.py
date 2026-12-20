@@ -904,6 +904,22 @@ def build_inputs(root: Path, finding: dict, env: dict) -> dict:
         if imported_rel not in files and imported.stat().st_size <= SOURCE_CAP:
             files[imported_rel] = read(imported, SOURCE_CAP)
 
+    previous = previous_refusal()
+    if previous:
+        # The refusal names the tests that broke. A second attempt that knows
+        # what the first one broke is worth more than one that repeats it —
+        # and it can only answer a test it can see, which is why those files
+        # travel with the second attempt ahead of the scored tests even when
+        # they scored below the cut: the cap keeps the head.
+        for match in re.finditer(r'[A-Za-z0-9_./-]+\.(?:test|spec)\.[cm]?[jt]sx?',
+                                 previous):
+            candidate = (root / match.group(0)).resolve()
+            if root not in candidate.parents or not candidate.is_file():
+                continue
+            broke_rel = candidate.relative_to(root).as_posix()
+            if broke_rel not in files and candidate.stat().st_size <= TEST_CAP:
+                files[broke_rel] = read(candidate, TEST_CAP)
+
     for _, path in collect_tests(root, source)[:3]:
         test_rel = path.relative_to(root).as_posix()
         if test_rel not in files:
@@ -914,21 +930,6 @@ def build_inputs(root: Path, finding: dict, env: dict) -> dict:
     for candidate_rel in related_candidates(text, source, root):
         if candidate_rel not in files:
             files[candidate_rel] = read(root / candidate_rel, TEST_CAP)
-
-    previous = previous_refusal()
-    if previous:
-        # The refusal names the tests that broke. A second attempt that knows
-        # what the first one broke is worth more than one that repeats it —
-        # and it can only answer a test it can see, which is why those files
-        # travel with the second attempt even when they scored below the cut.
-        for match in re.finditer(r'[A-Za-z0-9_./-]+\.(?:test|spec)\.[cm]?[jt]sx?',
-                                 previous):
-            candidate = (root / match.group(0)).resolve()
-            if root not in candidate.parents or not candidate.is_file():
-                continue
-            broke_rel = candidate.relative_to(root).as_posix()
-            if broke_rel not in files and candidate.stat().st_size <= TEST_CAP:
-                files[broke_rel] = read(candidate, TEST_CAP)
 
     context = (env.get('REPO_CONTEXT') or '').strip()
     context = (context + '\n' if context else '') + (

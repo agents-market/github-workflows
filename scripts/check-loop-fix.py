@@ -1017,10 +1017,13 @@ paths:
     def _(tmp: Path) -> None:
         root = tmp / 'repo'
         (root / 'src').mkdir(parents=True)
-        (root / 'src' / 'a.ts').write_text('export const a = 1;\n')
-        (root / 'src' / 'index.ts').write_text("export * from './a.js';\n")
+        (root / 'src' / 'a.ts').write_text(
+            "import { h } from './helper.js';\nexport const a = h;\n")
+        (root / 'src' / 'helper.ts').write_text('export const h = 1;\n')
         # Four tests: the three the source name scores, and one that scored
-        # below the cut and broke anyway. A retry can only answer what it sees.
+        # below the cut and broke anyway. The import plus the three scored
+        # tests fill the cap, so the broken test only travels if it goes
+        # ahead of them. A retry can only answer what it sees.
         for name in ('a-one', 'a-two', 'a-three'):
             (root / 'tests').mkdir(exist_ok=True)
             (root / 'tests' / f'{name}.test.ts').write_text(
@@ -1041,7 +1044,8 @@ paths:
         finally:
             loop_fix.PREVIOUS_FILE = saved
         check('the second attempt is shown the test the first one broke',
-              'tests/far.test.ts' in inputs['source_files'],
+              'tests/far.test.ts' in inputs['source_files']
+              and len(inputs['source_files']) <= loop_fix.MAX_SOURCE_FILES,
               sorted(inputs['source_files']))
 
     @case('a refusal that broke the suite asks for one more attempt')
