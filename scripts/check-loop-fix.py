@@ -43,6 +43,9 @@ _spec.loader.exec_module(loop_fix)
 # writes. A check points it at a file of its own; the default would be a
 # file on the machine that runs the check.
 loop_fix.PREVIOUS_FILE = Path('/nonexistent/previous-refusal.txt')
+# The policy step reads the source from the finding file the previous step
+# wrote; the checks point it at a file of their own (or at nothing).
+loop_fix.FINDING_FILE = Path('/nonexistent/finding.json')
 
 failures = 0
 
@@ -443,6 +446,12 @@ paths:
         check('  and this path no longer matches a rule',
               again['autonomy'] == 'patch' and again['path_rule'] == '',
               str(again))
+        osv = loop_fix.patch_manifest(
+            {'id': 'f' * 12, 'path': 'src/payments/charge.py', 'source': 'osv'},
+            root=root)
+        check('  a source floor overrides the path rule in the manifest',
+              osv['autonomy'] == 'propose' and osv['path_rule'] == 'source:osv',
+              str(osv))
 
     # ----------------------------------------------------------- finding
 
@@ -496,6 +505,42 @@ paths:
                 check('a malformed finding block fails the run', False, 'no error')
             except ValueError:
                 check('a malformed finding block fails the run', True)
+
+    @case('the finding block carries optional source and cwe')
+    def _(tmp: Path) -> None:
+        body = ('<!-- agentsmarket-finding -->\n~~~~json\n'
+                '{"id": "abc", "path": "src/a.ts", "severity": "must_fix",'
+                ' "title": "t", "source": "OSV", "cwe": "CWE-79"}\n~~~~\n')
+        found, _ = loop_fix.read_finding(body, ['agentsmarket-audit:x'])
+        check('the finding block carries optional source and cwe',
+              found is not None and loop_fix.source_of(found) == 'osv'
+              and found.get('cwe') == 'CWE-79', str(found))
+        old = ('<!-- agentsmarket-finding -->\n~~~~json\n'
+               '{"id": "abc", "path": "src/a.ts", "severity": "must_fix",'
+               ' "title": "t"}\n~~~~\n')
+        found, _ = loop_fix.read_finding(old, ['agentsmarket-audit:x'])
+        check('  an old finding without a source is a review',
+              found is not None and loop_fix.source_of(found) == 'review')
+
+    @case('the policy step reads the source from the finding the previous step wrote')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        root.mkdir()
+        policy_file(root, 'autonomy: patch\n')
+        finding_file = tmp / 'finding.json'
+        finding_file.write_text(json.dumps({'source': 'osv'}))
+        previous_file = loop_fix.FINDING_FILE
+        previous_path = os.environ.pop('FINDING_PATH', None)
+        loop_fix.FINDING_FILE = finding_file
+        try:
+            out = loop_fix.policy(root=root)
+        finally:
+            loop_fix.FINDING_FILE = previous_file
+            if previous_path is not None:
+                os.environ['FINDING_PATH'] = previous_path
+        check('the policy step reads the source from the finding the previous step wrote',
+              out['autonomy'] == 'propose' and out['path_rule'] == 'source:osv',
+              str(out))
 
     @case('a finding without the required keys is refused')
     def _(tmp: Path) -> None:
@@ -801,6 +846,62 @@ paths:
         rung, rule = loop_fix.effective_autonomy(explicit, 'tests/slug.test.ts')
         check('  an explicit path rule still wins',
               (rung, rule) == ('patch', 'tests/**'), f'{rung} {rule}')
+
+    @case('a source floor keeps secrets and dependency bumps out of the fixer')
+    def _(tmp: Path) -> None:
+        patch = {'autonomy': 'patch', 'path_rules': '[]'}
+        rung, rule = loop_fix.effective_autonomy(patch, 'src/a.ts', 'osv')
+        check('an osv finding is proposed, not patched',
+              (rung, rule) == ('propose', 'source:osv'), f'{rung} {rule}')
+        rung, rule = loop_fix.effective_autonomy(patch, 'src/a.ts', 'secrets')
+        check('a secret finding is proposed, not patched',
+              (rung, rule) == ('propose', 'source:secrets'), f'{rung} {rule}')
+        merge = {'autonomy': 'merge',
+                 'path_rules': json.dumps([{'when': 'src/**', 'autonomy': 'merge'}])}
+        rung, rule = loop_fix.effective_autonomy(merge, 'src/a.ts', 'secrets')
+        check('  a merge path cannot lower the source floor',
+              (rung, rule) == ('propose', 'source:secrets'), f'{rung} {rule}')
+        rung, rule = loop_fix.effective_autonomy(patch, 'src/a.ts', 'review')
+        check('  a review finding keeps the path rung',
+              (rung, rule) == ('patch', ''), f'{rung} {rule}')
+        quiet = {'autonomy': 'issue', 'path_rules': '[]'}
+        rung, rule = loop_fix.effective_autonomy(quiet, 'src/a.ts', 'osv')
+        check('  a rung below propose is not raised',
+              (rung, rule) == ('issue', ''), f'{rung} {rule}')
+
+    @case('the fixer is put in proposal mode for a source floor')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        (root / 'src').mkdir(parents=True)
+        (root / 'src' / 'a.ts').write_text('export const a = 1;\n')
+        policy_file(root, 'version: 2\nautonomy: patch\ntests:\n  command: npm test\n')
+        finding = tmp / 'finding.json'
+        finding.write_text(json.dumps({
+            'id': 'f' * 12, 'path': 'src/a.ts', 'severity': 'must_fix',
+            'title': 't', 'source': 'osv'}))
+        inputs = tmp / 'inputs.json'
+        previous = {name: getattr(loop_fix, name)
+                    for name in ('FINDING_FILE', 'INPUTS_FILE', 'WORKSPACE')}
+        loop_fix.FINDING_FILE = finding
+        loop_fix.INPUTS_FILE = inputs
+        loop_fix.WORKSPACE = root
+        env = {'PROVIDER': 'minimax', 'MODEL': 'MiniMax-M3',
+               'REQUIRE_TEST': 'true', 'REPO_CONTEXT': ''}
+        old = {key: os.environ.get(key) for key in env}
+        os.environ.update(env)
+        try:
+            loop_fix.sources()
+        finally:
+            for key, value in old.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            for name, value in previous.items():
+                setattr(loop_fix, name, value)
+        written = json.loads(inputs.read_text())
+        check('the fixer is put in proposal mode for a source floor',
+              written['mode'] == 'propose', written.get('mode', ''))
 
     @case('an import never sends a .env or a key')
     def _(tmp: Path) -> None:

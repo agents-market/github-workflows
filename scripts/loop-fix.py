@@ -339,12 +339,34 @@ def path_policy_sha(rules: list[dict]) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def effective_autonomy(values: dict, path: str) -> tuple[str, str]:
+# Sources that carry their own rung: the test gate cannot prove a version
+# bump or the rotation of a leaked key, so these never reach the fixer with
+# a patch, whatever `paths:` says. `plan` and `issue` are already below
+# `propose` and stay as the policy chose them.
+SOURCE_FLOORS = {'secrets': 'propose', 'osv': 'propose'}
+
+
+def source_of(finding: dict) -> str:
+    """The finding's source; a finding from before the field is a review."""
+    return str(finding.get('source') or 'review').strip().lower() or 'review'
+
+
+def finding_source() -> str:
+    """The source of the finding the finding step wrote, when it is known."""
+    try:
+        return source_of(json.loads(FINDING_FILE.read_text()))
+    except (OSError, ValueError, AttributeError):
+        return 'review'
+
+
+def effective_autonomy(values: dict, path: str,
+                       source: str = 'review') -> tuple[str, str]:
     """The rung this finding's path is under, and the rule that chose it.
 
     Rules are read top to bottom and the last match wins: the file is
     written from the general to the specific, and the later rule is the
-    more specific one. An unknown path inherits `autonomy:`.
+    more specific one. An unknown path inherits `autonomy:`. A source floor
+    (see `SOURCE_FLOORS`) wins over any rung that would patch or merge.
     """
     rung = values.get('autonomy') or 'patch'
     rule = ''
@@ -356,6 +378,10 @@ def effective_autonomy(values: dict, path: str) -> tuple[str, str]:
     # An explicit `paths:` rule still wins — it is the repository speaking.
     if not rule and path and TEST_FILE.search(path):
         return 'propose', ''
+    name = str(source or 'review').strip().lower() or 'review'
+    floor = SOURCE_FLOORS.get(name)
+    if floor and rung not in ('plan', 'issue', 'propose'):
+        return floor, f'source:{name}'
     return rung, rule
 
 
@@ -412,7 +438,7 @@ def policy(root: Path | None = None, path: Path | None = None) -> dict:
         doc = load_yaml(path)
         out = policy_values(doc)
         finding_path = os.environ.get('FINDING_PATH', '')
-        rung, rule = effective_autonomy(out, finding_path)
+        rung, rule = effective_autonomy(out, finding_path, finding_source())
         if rung == 'canary' and finding_path:
             denied = next((prefix for prefix in CANARY_DENIED_PREFIXES
                            if finding_path == prefix.rstrip('/')
@@ -1020,7 +1046,7 @@ def sources() -> int:
     root = WORKSPACE
     finding = json.loads(FINDING_FILE.read_text())
     values = resolved_policy(root)
-    rung, _ = effective_autonomy(values, finding.get('path', ''))
+    rung, _ = effective_autonomy(values, finding.get('path', ''), source_of(finding))
     env = {
         'PROVIDER': os.environ['PROVIDER'],
         'MODEL': os.environ['MODEL'],
@@ -1192,7 +1218,7 @@ def patch_manifest(finding: dict, root: Path | None = None) -> dict:
     two jobs would test something else than what was fixed.
     """
     values = resolved_policy(root=root)
-    rung, rule = effective_autonomy(values, finding.get('path', ''))
+    rung, rule = effective_autonomy(values, finding.get('path', ''), source_of(finding))
     return {
         'test_command': values['test_command'],
         'setup_command': values['setup_command'],
