@@ -200,7 +200,7 @@ reported, and it blocks nothing.
 | `review.max_severity` / `review.ref` | the worst severity found, and the commit the review looked at |
 | `review.block_on` / `review.advisory_on` | the policy the verdict was made with, as it was read |
 | `autonomy.rung` | the rung the finding's path was under (`patch` by default) |
-| `autonomy.rule` | the `paths:` rule that chose it, when one did |
+| `autonomy.rule` | the `paths:` rule that chose it, or `source:<name>` when a source floor did (`secrets`, `osv`) |
 | `autonomy.paths_sha` | sha256 of the `paths:` block, so two runs can be compared |
 
 The verify job uploads its copy as `loop-receipt-<run>-<attempt>` before the
@@ -371,6 +371,11 @@ everywhere. Version 2 adds `paths:`.
   cannot override the `manual` or `propose` floors, and the policy reader
   refuses `canary` under `.git/`, `.github/` and `.agentsmarket/` before the
   model runs.
+- A source floor outranks the path rules for two sources: a finding whose
+  block says `source: secrets` or `source: osv` is put at `propose` when the
+  path would otherwise patch, merge, canary or release. The gate cannot prove
+  a key rotation or a dependency bump; `plan` and `issue` stay as the policy
+  chose them.
 
 A version 1 file behaves exactly as before. `paths:` without `version: 2` is
 an error, not an ignored block: a policy that silently does nothing is worse
