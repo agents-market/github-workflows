@@ -138,8 +138,9 @@ def verified_dir() -> Path:
 # something a model reads.
 TEST_CAP = 120_000
 SOURCE_CAP = 200_000
-# Five files: the finding's file, its imports, and the test that proves the
-# fix. Three cut the imports off the moment a source had a test beside it.
+# Five files: the finding's file, the other files it locates, its imports,
+# and the test that proves the fix. Three cut the imports off the moment a
+# source had a test beside it.
 MAX_SOURCE_FILES = 5
 # What TypeScript writes for a module, and what it leaves out of an import.
 MODULE_SUFFIXES = ('.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs')
@@ -778,14 +779,9 @@ def collect_tests(root: Path, source: Path) -> list[tuple[int, Path]]:
     return tests
 
 
-def related_candidates(text: str, source: Path, root: Path) -> list[str]:
-    """The files the finding names that are in the checkout.
-
-    The evidence is sometimes in a file the finding only names. A finding
-    about a default in action.yml cannot be judged from inputs.ts alone, and
-    a fixer that says "not real" because it was not shown the file is worse
-    than one that asks for it.
-    """
+def referenced_candidates(text: str, source: Path, root: Path,
+                          limit: int | None = None) -> list[str]:
+    """The files a piece of finding text names that are in the checkout."""
     def resolve_candidate(candidate: str) -> Path | None:
         # A bare `action.yml` is written from the package it belongs to,
         # not from the repository root.
@@ -817,9 +813,33 @@ def related_candidates(text: str, source: Path, root: Path) -> list[str]:
         if path.stat().st_size > TEST_CAP:
             continue
         related.append(candidate_rel)
-        if len(related) == 3:
+        if limit is not None and len(related) == limit:
             break
     return related
+
+
+def related_candidates(text: str, source: Path, root: Path) -> list[str]:
+    """The files the finding names that are in the checkout.
+
+    The evidence is sometimes in a file the finding only names. A finding
+    about a default in action.yml cannot be judged from inputs.ts alone, and
+    a fixer that says "not real" because it was not shown the file is worse
+    than one that asks for it.
+    """
+    return referenced_candidates(text, source, root, limit=3)
+
+
+def located_candidates(finding: dict, source: Path, root: Path) -> list[str]:
+    """The files the finding's path and location name, in the order given.
+
+    A finding can be about one pattern repeated in several files: `path`
+    and `location` then list all of them, joined by commas or prose. The
+    first one is the primary source; the rest still have to travel with the
+    fixer, ahead of imports and tests, because the cap keeps the head and a
+    fixer that never sees the second handler patches only the first.
+    """
+    text = ' '.join(str(finding.get(key) or '') for key in ('path', 'location'))
+    return referenced_candidates(text, source, root, limit=MAX_SOURCE_FILES)
 
 
 def module_candidates(target: Path) -> list[Path]:
@@ -890,6 +910,12 @@ def build_inputs(root: Path, finding: dict, env: dict) -> dict:
         return body
 
     files = {rel: read(source, SOURCE_CAP)}
+    # The finding's other named files come before imports and tests: a
+    # multi-file finding names the sibling handlers and the contract it
+    # talks about, and the cap keeps the head.
+    for candidate_rel in located_candidates(finding, source, root):
+        if candidate_rel not in files:
+            files[candidate_rel] = read(root / candidate_rel, TEST_CAP)
     # The finding's file first, then the modules it imports. A finding can
     # point at a test ("this behaviour is not asserted"): the file that has
     # to change is then the module the test imports, and a fixer shown only
