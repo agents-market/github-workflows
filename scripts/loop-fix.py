@@ -859,23 +859,34 @@ def module_candidates(target: Path) -> list[Path]:
             + [target / f'index{ext}' for ext in MODULE_SUFFIXES])
 
 
+# The bundler aliases and the roots they name, in the order they are tried:
+# `~/` is the repository root (and, in a monorepo, the package root); `@/` is
+# `src/` then the root (Vite, Nuxt, Astro); `#/` is the root then `src/`.
+ALIAS_PREFIXES = {'~/': ('',), '@/': ('src', ''), '#/': ('', 'src')}
+
+
 def resolve_import(spec: str, base: Path, root: Path) -> Path | None:
-    """The file an import names, when it is a relative or `~/` path in the tree.
+    """The file an import names, when it is a relative or aliased path in the tree.
 
     `~/x` is the repository's alias for its root (and, in a monorepo, for the
-    package root); both are tried. A bare package name is not a file in this
-    checkout and is left to the model's knowledge of its API.
+    package root); `@/x` and `#/x` are the bundler aliases for `src/` and the
+    root. Every root from the file up to the repository is tried. A bare
+    package name is not a file in this checkout and is left to the model's
+    knowledge of its API.
     """
     if spec.startswith('.'):
         targets = [base / spec]
-    elif spec.startswith('~/'):
+    else:
+        alias = next((a for a in ALIAS_PREFIXES if spec.startswith(a)), None)
+        if alias is None:
+            return None
+        rest = spec[len(alias):]
         targets = []
         for parent in [base, *base.parents]:
-            targets.append(parent / spec[2:])
+            for prefix in ALIAS_PREFIXES[alias]:
+                targets.append(parent / prefix / rest)
             if parent == root:
                 break
-    else:
-        return None
     for target in targets:
         for candidate in module_candidates(target):
             resolved = candidate.resolve()

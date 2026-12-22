@@ -725,6 +725,48 @@ paths:
               'utils/address.ts' in inputs['source_files'],
               ', '.join(inputs['source_files']))
 
+    @case('an @/ import resolves from src, then the package root')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        (root / 'src' / 'pages').mkdir(parents=True)
+        (root / 'src' / 'pages' / 'home.ts').write_text(
+            "import { address } from '@/utils/address';\n"
+            "import { config } from '@/config';\n"
+            "export const home = [address, config];\n")
+        (root / 'src' / 'utils').mkdir()
+        (root / 'src' / 'utils' / 'address.ts').write_text('export const address = 1;\n')
+        (root / 'config.ts').write_text('export const config = 2;\n')
+        env = {'PROVIDER': 'minimax', 'MODEL': 'MiniMax-M3',
+               'TEST_COMMAND': 'npm test', 'REQUIRE_TEST': 'true', 'REPO_CONTEXT': ''}
+        finding = {'id': 'f' * 12, 'path': 'src/pages/home.ts',
+                   'severity': 'must_fix', 'title': 't'}
+        inputs = loop_fix.build_inputs(root, finding, env)
+        sent = list(inputs['source_files'])
+        check('an @/ import resolves from src, then the package root',
+              'src/utils/address.ts' in sent and 'config.ts' in sent,
+              ', '.join(sent))
+
+    @case('a #/ import resolves from the package root, then src')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        (root / 'src').mkdir(parents=True)
+        (root / 'src' / 'handler.ts').write_text(
+            "import { address } from '#/utils/address';\n"
+            "import { widget } from '#/widget';\n"
+            "export const handler = [address, widget];\n")
+        (root / 'utils').mkdir()
+        (root / 'utils' / 'address.ts').write_text('export const address = 1;\n')
+        (root / 'src' / 'widget.ts').write_text('export const widget = 2;\n')
+        env = {'PROVIDER': 'minimax', 'MODEL': 'MiniMax-M3',
+               'TEST_COMMAND': 'npm test', 'REQUIRE_TEST': 'true', 'REPO_CONTEXT': ''}
+        finding = {'id': 'f' * 12, 'path': 'src/handler.ts',
+                   'severity': 'must_fix', 'title': 't'}
+        inputs = loop_fix.build_inputs(root, finding, env)
+        sent = list(inputs['source_files'])
+        check('a #/ import resolves from the package root, then src',
+              'utils/address.ts' in sent and 'src/widget.ts' in sent,
+              ', '.join(sent))
+
     @case('a nested worktree does not send the same test twice')
     def _(tmp: Path) -> None:
         root = tmp / 'repo'
