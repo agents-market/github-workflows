@@ -671,6 +671,43 @@ paths:
               'src/utils/chain-registry.test.ts' in sent
               and len(sent) <= loop_fix.MAX_SOURCE_FILES)
 
+    @case('a finding that locates several files sends all of them before imports')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        (root / 'src' / 'handlers').mkdir(parents=True)
+        (root / 'src' / 'types').mkdir()
+        (root / 'src' / 'handlers' / 'first.ts').write_text(
+            "import { one } from './one';\n"
+            "import { two } from './two';\n"
+            "import { three } from './three';\n"
+            "import { four } from './four';\n"
+            "export const first = [one, two, three, four];\n")
+        for name in ('one', 'two', 'three', 'four'):
+            (root / 'src' / 'handlers' / f'{name}.ts').write_text(
+                f'export const {name} = 1;\n')
+        for name in ('second', 'third', 'fourth'):
+            (root / 'src' / 'handlers' / f'{name}.ts').write_text(
+                f'export const {name} = 2;\n')
+        (root / 'src' / 'types' / 'contract.ts').write_text('export const contract = 4;\n')
+        env = {'PROVIDER': 'minimax', 'MODEL': 'MiniMax-M3',
+               'TEST_COMMAND': 'npm test', 'REQUIRE_TEST': 'true', 'REPO_CONTEXT': ''}
+        finding = {
+            'id': 'f' * 12,
+            'path': 'src/handlers/first.ts',
+            'location': ('src/handlers/first.ts:5, src/handlers/second.ts:2, '
+                         'src/handlers/third.ts:2, src/handlers/fourth.ts:2; '
+                         'contract in src/types/contract.ts:1'),
+            'severity': 'should_fix', 'title': 't',
+        }
+        inputs = loop_fix.build_inputs(root, finding, env)
+        sent = list(inputs['source_files'])
+        check('a finding that locates several files sends all of them before imports',
+              sent == ['src/handlers/first.ts', 'src/handlers/second.ts',
+                       'src/handlers/third.ts', 'src/handlers/fourth.ts',
+                       'src/types/contract.ts']
+              and len(sent) <= loop_fix.MAX_SOURCE_FILES,
+              ', '.join(sent))
+
     @case('a ~/ import resolves from the package root')
     def _(tmp: Path) -> None:
         root = tmp / 'repo'
