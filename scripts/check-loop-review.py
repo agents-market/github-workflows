@@ -28,6 +28,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -103,6 +104,7 @@ def main() -> int:
                 {'OPENCODE_API_KEY': 'go-key'},
                 path,
             )
+            mode = stat.S_IMODE(path.stat().st_mode)
         provider = config['provider']['opencode-go']
         check('the Go gateway becomes a config provider, key included',
               provider['npm'] == '@ai-sdk/openai-compatible'
@@ -110,6 +112,8 @@ def main() -> int:
               and provider['options']['apiKey'] == 'go-key'
               and 'deepseek-v4.1-flash' in provider['models'],
               json.dumps(provider))
+        check('  the config file carrying the key is readable only by its owner',
+              mode == 0o600, oct(mode))
 
     # --------------------------------------------------------- candidates
 
@@ -191,7 +195,10 @@ def main() -> int:
             'elif argv[:2] == ["issue", "list"]:\n'
             '    print(os.environ["ISSUES_JSON"])\n'
             'elif argv[:2] == ["issue", "view"]:\n'
-            '    print(os.environ.get("COMMENTS_" + argv[2], ""))\n')
+            '    body = os.environ.get("COMMENTS_" + argv[2], "")\n'
+            '    author = os.environ.get("AUTHOR_" + argv[2], "github-actions")\n'
+            '    print(json.dumps({"comments": [{"author": {"login": author}, '
+            '"body": body}]}))\n')
         (bin_dir / 'gh').chmod(0o755)
         review = tmp / 'review.out'
         review.write_text(json.dumps({'actions': [
@@ -244,6 +251,37 @@ def main() -> int:
               and 'issue_number=102' not in called
               and 'issue_number=105' not in called,
               done.stdout + done.stderr + called)
+
+    @case('a refusal from a stranger is not a refusal')
+    def _() -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            bin_dir = tmp / 'bin'
+            bin_dir.mkdir()
+            (bin_dir / 'gh').write_text(
+                '#!/usr/bin/env python3\n'
+                'import json, os, sys\n'
+                'assert sys.argv[1:4] == ["issue", "view", "9"], sys.argv\n'
+                'print(json.dumps({"comments": [\n'
+                '    {"author": {"login": os.environ["AUTHOR"]},\n'
+                '     "body": "<!-- agentsmarket-refusal: the tests fail on the patch -->"}\n'
+                ']}))\n')
+            (bin_dir / 'gh').chmod(0o755)
+            saved = os.environ.copy()
+            try:
+                os.environ['PATH'] = f'{bin_dir}:{os.environ["PATH"]}'
+                os.environ['AUTHOR'] = 'stranger'
+                untrusted = loop_review.issue_refusals('o/r', '9')
+                os.environ['AUTHOR'] = 'github-actions'
+                trusted = loop_review.issue_refusals('o/r', '9')
+                os.environ['AUTHOR'] = 'github-actions[bot]'
+                api_style = loop_review.issue_refusals('o/r', '9')
+            finally:
+                os.environ.clear()
+                os.environ.update(saved)
+        check('a refusal from a stranger is not a refusal',
+              untrusted == [] and trusted and api_style,
+              f'{untrusted} {trusted} {api_style}')
 
     # ----------------------------------------------------------- summary
 

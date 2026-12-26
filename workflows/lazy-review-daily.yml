@@ -94,16 +94,24 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
 
       # OpenCode 2 has its own installer; the v1 one refuses a 2.x version.
+      # The installer is downloaded and checked against its recorded sha256
+      # before it runs: a URL that changes under us is a refusal, not a run.
       - name: Install OpenCode
+        env:
+          OPENCODE_INSTALL_SHA256: 46db1938207f40fa82c49e5c3ea55e774e3fc684eda4f0567a3e8b4ee036397b
         run: |
           set -euo pipefail
-          curl -fsSL https://opencode.ai/v2/install | bash -s -- --version "$OPENCODE_VERSION" --no-modify-path
+          INSTALLER="$RUNNER_TEMP/opencode-install.sh"
+          curl -fsSL https://opencode.ai/v2/install -o "$INSTALLER"
+          echo "$OPENCODE_INSTALL_SHA256  $INSTALLER" | sha256sum -c -
+          bash "$INSTALLER" --version "$OPENCODE_VERSION" --no-modify-path
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
 
       # The script is code and it lives in one place: agents-market/github-workflows,
@@ -123,9 +131,9 @@ jobs:
       # the CLI carries its own authorization.
       - name: Configure the model
         env:
-          MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          MINIMAX_API_KEY: ${{ startsWith(vars.LAZY_REVIEW_MODEL || 'minimax/MiniMax-M3', 'minimax/') && secrets.MINIMAX_API_KEY || '' }}
+          OPENROUTER_API_KEY: ${{ startsWith(vars.LAZY_REVIEW_MODEL || 'minimax/MiniMax-M3', 'openrouter/') && secrets.OPENROUTER_API_KEY || '' }}
+          OPENCODE_API_KEY: ${{ startsWith(vars.LAZY_REVIEW_MODEL || 'minimax/MiniMax-M3', 'opencode-go/') && secrets.OPENCODE_API_KEY || '' }}
           MODEL: ${{ env.MODEL }}
         run: python3 "$RUNNER_TEMP/loop-review.py" model-config
 
@@ -175,9 +183,9 @@ jobs:
       - name: Run the review
         env:
           GH_TOKEN: ${{ github.token }}
-          MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          MINIMAX_API_KEY: ${{ startsWith(vars.LAZY_REVIEW_MODEL || 'minimax/MiniMax-M3', 'minimax/') && secrets.MINIMAX_API_KEY || '' }}
+          OPENROUTER_API_KEY: ${{ startsWith(vars.LAZY_REVIEW_MODEL || 'minimax/MiniMax-M3', 'openrouter/') && secrets.OPENROUTER_API_KEY || '' }}
+          OPENCODE_API_KEY: ${{ startsWith(vars.LAZY_REVIEW_MODEL || 'minimax/MiniMax-M3', 'opencode-go/') && secrets.OPENCODE_API_KEY || '' }}
           AGENTSMARKET_AUDIT_JOURNAL_DIR: ${{ runner.temp }}/agentsmarket-journal
           SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || '' }}
           MIN_SEVERITY: ${{ github.event_name == 'workflow_dispatch' && inputs.min_severity || '' }}

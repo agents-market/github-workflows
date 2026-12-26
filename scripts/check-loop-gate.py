@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -185,6 +186,8 @@ def run_gate(repo: Path, payload: dict, *, finding=None, inputs=None,
         'GITHUB_REPOSITORY': 'example/repo',
         'GITHUB_RUN_ID': '1',
         'GITHUB_SHA': '0' * 40,
+        'GATE_OUTPUT_DIR': str(tmp / 'gate-out'),
+        'RUNNER_TEMP': str(tmp),
     })
     if autonomy:
         env['AUTONOMY'] = autonomy
@@ -672,6 +675,44 @@ exit 1
         check('the receipt names the rung and the path rule that chose it',
               data['autonomy'] == {'rung': 'manual', 'rule': '**/payments*',
                                    'paths_sha': 'a' * 64}, json.dumps(data['autonomy']))
+
+    @case('the test gets its own tmp and no artifact paths')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        gate_out = tmp / 'gate-out'
+        names = ['GATE_OUTPUT_DIR', 'RESULT_FILE', 'FINDING_FILE', 'INPUTS_FILE',
+                 'FAILURE_FILE', 'RECEIPT_FILE', 'GITHUB_OUTPUT']
+        body = (
+            'import os\n'
+            'import unittest\n'
+            '\n'
+            'from calc import discount\n'
+            '\n'
+            '\n'
+            'class IsolatedTest(unittest.TestCase):\n'
+            '    def test_env(self):\n'
+            '        for name in ' + repr(names) + ':\n'
+            '            self.assertNotIn(name, os.environ)\n'
+            '        self.assertTrue(os.environ.get("TMPDIR"))\n'
+            '        self.assertNotIn("loop-gate", os.environ["TMPDIR"])\n'
+            '        self.assertNotEqual(os.environ["TMPDIR"], ' + repr(str(gate_out)) + ')\n'
+            '        self.assertEqual(discount(100), 90)\n'
+        )
+        done, failure, _, _ = run_gate(repo, result(
+            [{'file': 'calc.py', 'old_snippet': 'return price',
+              'new_snippet': 'return price * 0.9'}],
+            test_path='tests/test_isolated.py', test_content=body,
+        ))
+        check('the test gets its own tmp and no artifact paths',
+              done.returncode == 0, done.stdout + done.stderr + reason(failure))
+        check('  the gate outputs land in the private output directory',
+              (gate_out / 'result.json').is_file()
+              and (gate_out / 'changed.txt').is_file()
+              and (gate_out / 'fix.diff').is_file(),
+              sorted(p.name for p in gate_out.glob('*')) if gate_out.is_dir() else 'no dir')
+        mode = stat.S_IMODE((gate_out / 'result.json').stat().st_mode) \
+            if (gate_out / 'result.json').is_file() else 0
+        check('  the private output is readable only by its owner', mode == 0o600, oct(mode))
 
     for name, fn in cases:
         with tempfile.TemporaryDirectory() as directory:
