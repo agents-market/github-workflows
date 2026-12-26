@@ -348,18 +348,36 @@ def push_branch(repo: str, branch: str) -> None:
     git('push', '--force-with-lease', 'origin', f'HEAD:{branch}')
 
 
-def open_revert_pr(repo: str, branch: str, default_branch: str,
-                   target: dict, payload: dict) -> tuple[int, str]:
-    """Open the revert pull request and return its number and URL."""
-    title = f'revert(loop): #{target["pr"]} {target["title"]}'.strip()
-    body = '\n'.join([
+def revert_pr_body(target: dict, payload: dict, marker: str) -> str:
+    """The revert PR body, carrying the revert receipt for the ledger.
+
+    The receipt stays next to the revert PR because the Actions artifact is
+    temporary; the autonomy ledger reads the target and the signal from here.
+    """
+    receipt = make_receipt(payload, target, 'reverted')
+    return '\n'.join([
         f'Reverts #{target["pr"]}.',
         '',
         f'Signal `{payload["signal_id"]}` from `{payload["source"]}`:',
         payload['reason'],
         '',
-        f'<!-- agentsmarket-revert-pr:{target["pr"]} -->',
+        '<details><summary>loop revert receipt</summary>',
+        '',
+        '```json',
+        json.dumps(receipt, indent=2),
+        '```',
+        '</details>',
+        '',
+        marker,
     ])
+
+
+def open_revert_pr(repo: str, branch: str, default_branch: str,
+                   target: dict, payload: dict) -> tuple[int, str]:
+    """Open the revert pull request and return its number and URL."""
+    title = f'revert(loop): #{target["pr"]} {target["title"]}'.strip()
+    marker = f'<!-- agentsmarket-revert-pr:{target["pr"]} -->'
+    body = revert_pr_body(target, payload, marker)
     done = gh('pr', 'create', '--repo', repo, '--head', branch,
               '--base', default_branch, '--title', title, '--body', body)
     url = done.stdout.strip()

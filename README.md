@@ -127,6 +127,22 @@ and writes one JSON row per PR; the results are published in
 [`scripts/check-loop-yield.py`](scripts/check-loop-yield.py) is what CI runs
 against its selection and arithmetic, without a repository or Jest.
 
+[`scripts/loop-ledger.py`](scripts/loop-ledger.py) replays the autonomy ladder
+(`patch -> merge -> canary`) from merged loop PR receipts, revert PRs and
+production deployments:
+
+```bash
+python3 scripts/loop-ledger.py simulate --repo web3eco/auth --since 2026-12-01 --now 2026-12-26T23:59:59Z
+```
+
+A merge becomes clean only after 14 days and 7 days after the next successful
+production deploy, whichever is later; without a successful deploy it stays
+`pending`. Reverts and production incidents demote the rule; promotions appear
+once the threshold and canary guards in the optional `.agentsmarket/loop.yaml`
+`ledger:` block are met. `--json` prints the same report as one object, and
+[`scripts/check-loop-ledger.py`](scripts/check-loop-ledger.py) is what CI runs
+against the arithmetic.
+
 ## What's here
 
 ### `pipelines/` — canonical pipelines

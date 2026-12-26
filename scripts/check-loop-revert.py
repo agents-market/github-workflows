@@ -357,6 +357,13 @@ def main() -> int:
         check('  the revert PR carries Reverts and the marker',
               any('Reverts #123' in call and '<!-- agentsmarket-revert-pr:123 -->' in call
                   for call in calls), str(calls))
+        check('  the revert PR body carries the revert receipt for the ledger',
+              any('Reverts #123' in call
+                  and '<details><summary>loop revert receipt</summary>' in call
+                  and '"action": "reverted"' in call
+                  and '"merge_sha": "' + change + '"' in call
+                  and '"signal_id": "sig-1"' in call
+                  for call in calls), str(calls))
         check('  auto-merge is enabled and both threads are told',
               any('pr merge 124' in call and '--auto' in call for call in calls)
               and any('pr comment 123' in call
