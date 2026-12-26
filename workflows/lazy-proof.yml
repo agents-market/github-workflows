@@ -1,0 +1,91 @@
+# Lazy Proof — the proof gate on every pull request.
+#
+# The logic lives in scripts/loop-proof.py at LOOP_GATE_REF; this file owns
+# the triggers and nothing else. For each changed unit test file it runs the
+# test on the pull request and on the base tree (with only the changed test
+# files restored from the pull request), then asks loop-gate.py's
+# classify_red why the old tree failed. No model, no key, no secret.
+#
+# Only `assertion` proves the change: a test that passed on the old code too,
+# could not run, or stopped at an old-code crash proves nothing. The comment
+# is updated in place by its marker (`<!-- agentsmarket-proof -->`).
+#
+# Blocking is off by default. Set the repository variable LAZY_PROOF_BLOCK to
+# `true` to fail the check when changed tests do not prove the change.
+# Runner detection covers Jest and Vitest; set LAZY_PROOF_TEST_COMMAND to a
+# template with `{tests}` and `{out}` for another runner.
+name: Lazy Proof
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: lazy-proof-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  LOOP_GATE_REF: latest
+
+jobs:
+  proof:
+    name: Proof gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PROOF_BLOCK: ${{ vars.LAZY_PROOF_BLOCK || 'false' }}
+      PROOF_TEST_COMMAND: ${{ vars.LAZY_PROOF_TEST_COMMAND }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PROOF_REPORT: ${{ runner.temp }}/loop-proof.md
+      PROOF_RESULT: ${{ runner.temp }}/loop-proof.json
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The default pull_request ref is GitHub's test merge commit; both
+          # the base and head SHAs are in its history, from forks included.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Enable pnpm when the repository locks with it
+        run: |
+          if [ -f pnpm-lock.yaml ]; then corepack enable; fi
+      - name: Fetch the proof script
+        run: |
+          set -euo pipefail
+          for script in loop-proof.py loop-yield.py loop-gate.py; do
+            curl -fsSL "https://raw.githubusercontent.com/agents-market/github-workflows/${LOOP_GATE_REF}/scripts/${script}" -o "$RUNNER_TEMP/${script}"
+          done
+          python3 -m py_compile "$RUNNER_TEMP/loop-proof.py" "$RUNNER_TEMP/loop-yield.py" "$RUNNER_TEMP/loop-gate.py"
+      - name: Measure the changed tests
+        id: proof
+        run: |
+          set +e
+          args=(run --repo-dir . --base "$BASE_SHA" --head "$HEAD_SHA" --report "$PROOF_REPORT" --out "$PROOF_RESULT")
+          if [ -n "$PROOF_TEST_COMMAND" ]; then args+=(--test-command "$PROOF_TEST_COMMAND"); fi
+          if [ "$PROOF_BLOCK" = "true" ]; then args+=(--block); fi
+          python3 "$RUNNER_TEMP/loop-proof.py" "${args[@]}"
+          code=$?
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+          exit "$code"
+      - name: Write the step summary
+        if: always()
+        run: |
+          if [ -f "$PROOF_REPORT" ]; then cat "$PROOF_REPORT" >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Comment on the pull request
+        if: always() && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f "$PROOF_REPORT" ]; then
+            python3 "$RUNNER_TEMP/loop-proof.py" comment \
+              --repo "${{ github.repository }}" \
+              --pr "${{ github.event.pull_request.number }}" \
+              --body-file "$PROOF_REPORT"
+          fi

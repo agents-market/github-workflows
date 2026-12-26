@@ -68,6 +68,27 @@ Each script is a thin `main()` over plain functions, so
 functions and check them against throwaway directories — no network, no token,
 no model. The checks are what say the code still behaves after it moved.
 
+### The proof gate on every pull request
+
+The test gate above runs on the loop's own patches. `workflows/lazy-proof.yml`
+runs the same question on **any** pull request, human or AI: it takes the
+changed unit test files, runs them on the pull request (must pass) and on the
+base tree with only those test files restored from the pull request, and asks
+the gate's own classifier why the old tree failed. The report is a sticky
+comment and a step summary; only an `assertion` failure on the old code proves
+the change. `green-on-old`, `build`, `runtime` and `unknown` do not. No model,
+no key, no secret; blocking is opt-in with the `LAZY_PROOF_BLOCK` repository
+variable. Runner detection covers Jest and Vitest, and
+`LAZY_PROOF_TEST_COMMAND` takes a `{tests}`/`{out}` template for anything
+else. The logic is [`scripts/loop-proof.py`](scripts/loop-proof.py), checked by
+[`scripts/check-loop-proof.py`](scripts/check-loop-proof.py).
+
+The canary rung's way back ships as
+[`workflows/loop-canary-revert.yml`](workflows/loop-canary-revert.yml): the
+public caller for `scripts/loop-revert.py`, wired to the same
+`loop-canary-signal` dispatch contract and pinned by SHA-256. The private
+`web3eco/shared-actions` reusable remains the web3eco org's wrapper.
+
 ### The yield
 
 Every `ai-issue-fix.yml` run writes `loop-receipt.json` — the finding, the
