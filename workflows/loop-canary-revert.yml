@@ -20,11 +20,11 @@ on:
     types: [loop-canary-signal]
   workflow_dispatch:
     inputs:
-      pr: {required: true, type: string}
-      reason: {required: true, type: string}
-      source: {required: true, type: string}
-      signal_id: {required: true, type: string}
-      merged_sha: {required: false, type: string}
+      pr: { required: true, type: string }
+      reason: { required: true, type: string }
+      source: { required: true, type: string }
+      signal_id: { required: true, type: string }
+      merged_sha: { required: false, type: string }
 
 permissions:
   contents: write
