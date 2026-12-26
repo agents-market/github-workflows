@@ -141,6 +141,14 @@ jobs:
       - name: The yield harness counts only what it measured
         run: python3 scripts/check-loop-yield.py
 
+      # The proof gate answers the same question as the gate's test half on
+      # every pull request, not only the loop's own: do the changed tests fail
+      # on the old code at an assertion? Selection, classification and the
+      # sticky comment are checked without a repository or a token, plus one
+      # throwaway git repository with a fake runner.
+      - name: The proof gate classifies only assertion failures as proof
+        run: python3 scripts/check-loop-proof.py
+
       # The review's verdict is what the loop's second gate reads, and the code
       # that produces it lives in a workflow file: nothing runs it until GitHub
       # does, and a real review costs a model call. This takes the python out

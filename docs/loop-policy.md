@@ -412,8 +412,15 @@ Payload fields:
 | `merged_sha` | no | Full 40-hex merge commit; when present it must equal the PR's `merge_commit_sha`. |
 | `repo` | no | When present it must equal the repository running the workflow. |
 
-Caller workflow in the consumer repository, pinned to the shared-actions
-release:
+Public caller: copy [`workflows/loop-canary-revert.yml`](../workflows/loop-canary-revert.yml)
+or let the updater in `agents-market/loop` write it
+(`scripts/sync-workflows.sh`); it has the triggers, permissions and steps
+above and pins `scripts/loop-revert.py` by `LOOP_GATE_REF` and
+`LOOP_REVERT_SHA256`. The web3eco org wraps the same script in the private
+`web3eco/shared-actions` reusable (`loop-canary-revert.yml@<SHA>`, v2.1.6+).
+Either way the caller owns the triggers and passes no `with:` values.
+
+Caller snippet for the private reusable:
 
 ```yaml
 name: Loop Canary Revert
@@ -423,11 +430,11 @@ on:
     types: [loop-canary-signal]
   workflow_dispatch:
     inputs:
-      pr: {required: true, type: string}
-      reason: {required: true, type: string}
-      source: {required: true, type: string}
-      signal_id: {required: true, type: string}
-      merged_sha: {required: false, type: string}
+      pr: { required: true, type: string }
+      reason: { required: true, type: string }
+      source: { required: true, type: string }
+      signal_id: { required: true, type: string }
+      merged_sha: { required: false, type: string }
 
 permissions:
   contents: write
@@ -459,6 +466,33 @@ jobs:
   the revert PR stays open and the comment says a human must merge it.
 - Comments the original PR and the issue its `Closes #N` names, and uploads
   `loop-revert-receipt.json` as an artifact on every exit path.
+
+## The proof gate on every pull request
+
+`workflows/lazy-proof.yml` is the same test question as the gate, asked of
+every pull request — a human's included. It needs no model, no key and no
+secret:
+
+1. selects the changed unit test files (the policy's `tests.glob` when there
+   is one, `\.(test|spec)\.tsx?$` otherwise);
+2. runs them on the pull request HEAD — they must pass, or the report is
+   `head-failed` and nothing is measured;
+3. runs them on the merge-base tree with only the changed test files restored
+   from the pull request — the gate's revert rule, every other file is old;
+4. classifies each failure with `scripts/loop-gate.py`'s `classify_red`.
+
+Verdicts: `proved` (at least one changed test fails on the old code at an
+assertion), `no-proof` (tests changed, none proved the change), `no-tests` (no
+unit test files changed), `head-failed`, or `error`. Only `assertion` proves;
+`green-on-old`, `build`, `runtime` and `unknown` do not. The result is a
+sticky comment (`<!-- agentsmarket-proof -->`) and a step summary.
+
+`LAZY_PROOF_BLOCK=true` (repository variable) makes `no-proof` fail the check;
+by default the check reports and does not block. Runner detection covers Jest
+and Vitest; `LAZY_PROOF_TEST_COMMAND` takes a command template with `{tests}`
+and `{out}` for another runner. The workflow fetches `loop-proof.py`,
+`loop-yield.py` and `loop-gate.py` at `LOOP_GATE_REF`, so the gate and the
+proof check share one copy of the classifier.
 
 ## A path that is decided by a human
 

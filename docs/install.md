@@ -41,6 +41,8 @@ From this repository, verbatim:
 ```
 .github/workflows/lazy-review-daily.yml   ← the audit half
 .github/workflows/ai-issue-fix.yml        ← the fix half
+.github/workflows/lazy-proof.yml          ← optional: proof check on every PR (no key)
+.github/workflows/loop-canary-revert.yml  ← optional: way back for autonomy: canary
 ```
 
 They pin the CLI and the pipeline versions at the top. Leave the pins; bump
