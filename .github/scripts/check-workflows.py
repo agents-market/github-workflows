@@ -137,6 +137,24 @@ def check(path: pathlib.Path, spec: dict) -> list[str]:
             if step.get("id") and not isinstance(step["id"], str):
                 problems.append(f"{where}: `id:` must be a string")
 
+            # 6b. the review's provider and model fall back to the caller's
+            #     repository variables, so switching a repository to OpenCode
+            #     does not require editing this reusable workflow.
+            if path.name == "ai-review.yml" and step.get("name") == "Collect diff":
+                env = step.get("env") or {}
+                provider = str(env.get("PROVIDER") or "")
+                model = str(env.get("MODEL") or "")
+                if "vars.AI_REVIEW_PROVIDER" not in provider:
+                    problems.append(
+                        f"{where}: PROVIDER is `{provider}` — it does not fall back to "
+                        "vars.AI_REVIEW_PROVIDER, so a repository cannot switch provider"
+                    )
+                if "vars.AI_REVIEW_MODEL" not in model:
+                    problems.append(
+                        f"{where}: MODEL is `{model}` — it does not fall back to "
+                        "vars.AI_REVIEW_MODEL, so a repository cannot switch model"
+                    )
+
             # 4. the `run:` block has to be a shell script the runner can
             #    start. A syntax error in it is not caught by anything else
             #    here, and it fails the job it is in — for a scheduled job,

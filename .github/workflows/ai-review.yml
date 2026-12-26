@@ -323,8 +323,11 @@ jobs:
           # The model is left empty on purpose: its default belongs to the
           # provider, and it is resolved below. A caller that has one key
           # must not also have to name the model that provider carries.
-          PROVIDER: ${{ inputs.provider || 'minimax' }}
-          MODEL: ${{ inputs.model }}
+          #
+          # Repository variables are the per-repository switch: `vars` resolves
+          # against the caller's repository, and a direct run on this one.
+          PROVIDER: ${{ inputs.provider || vars.AI_REVIEW_PROVIDER || 'minimax' }}
+          MODEL: ${{ inputs.model || vars.AI_REVIEW_MODEL }}
           MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
