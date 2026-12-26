@@ -2268,8 +2268,10 @@ def report() -> int:
                         'No pull request was opened. The run is at '
                         f'{run_url()}.'], check=True)
         # The branch is not attached to a pull request; remove it so a later
-        # run does not trip over a stale one.
-        subprocess.run(['git', 'push', 'origin', '--delete', branch], check=False)
+        # run does not trip over a stale one. `gh api` authenticates with
+        # GH_TOKEN, so the job keeps persisted checkout credentials off.
+        subprocess.run(['gh', 'api', '-X', 'DELETE',
+                        f'repos/{repo}/git/refs/heads/{branch}'], check=False)
     return 0
 
 

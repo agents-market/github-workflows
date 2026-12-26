@@ -2089,6 +2089,36 @@ with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               and str(see.get('output', '')).startswith(str(tmp / 'loop-gate-')),
               done.stdout + done.stderr + written + str(see))
 
+    @case('an orphaned branch is deleted through gh api, not git credentials')
+    def _(tmp: Path) -> None:
+        bin_dir = tmp / 'bin'
+        bin_dir.mkdir()
+        log = tmp / 'gh.log'
+        (bin_dir / 'gh').write_text(
+            '#!/usr/bin/env python3\n'
+            'import os, sys\n'
+            'with open(os.environ["GH_LOG"], "a") as f:\n'
+            '    f.write(" ".join(sys.argv[1:]) + "\\n")\n'
+            'if sys.argv[1:3] == ["pr", "list"]:\n'
+            '    print("")\n')
+        (bin_dir / 'gh').chmod(0o755)
+        env = {name: value for name, value in os.environ.items()
+               if name != 'GITHUB_OUTPUT'}
+        env.update({
+            'PATH': f'{bin_dir}:{os.environ["PATH"]}',
+            'GH_LOG': str(log),
+            'REPO': 'o/r',
+            'ISSUE': '7',
+            'BRANCH': 'agentsmarket/fix-abcdef123456',
+        })
+        done = subprocess.run([sys.executable, str(FIX), 'report'], env=env,
+                              capture_output=True, text=True)
+        called = log.read_text() if log.is_file() else ''
+        check('an orphaned branch is deleted through gh api, not git credentials',
+              done.returncode == 0
+              and 'api -X DELETE repos/o/r/git/refs/heads/agentsmarket/fix-abcdef123456' in called,
+              done.stdout + done.stderr + called)
+
     for name, fn in cases:
         with tempfile.TemporaryDirectory() as directory:
             try:
