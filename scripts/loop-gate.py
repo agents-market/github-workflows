@@ -38,8 +38,10 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(os.environ['GITHUB_WORKSPACE']).resolve()
@@ -49,6 +51,8 @@ INPUTS_FILE = Path(os.environ.get('INPUTS_FILE') or '/tmp/lazy-fix-inputs.json')
 FAILURE_FILE = Path(os.environ.get('FAILURE_FILE') or '/tmp/last-failure.json')
 RECEIPT_FILE = Path(os.environ.get('RECEIPT_FILE') or '/tmp/loop-receipt.json')
 RESULT_FILE = Path(os.environ['RESULT_FILE'])
+GATE_OUTPUT_DIR = Path(os.environ.get('GATE_OUTPUT_DIR')
+                       or (Path(os.environ.get('RUNNER_TEMP') or '/tmp') / 'loop-gate'))
 TEST_COMMAND = os.environ.get('TEST_COMMAND') or ''
 SETUP_COMMAND = (os.environ.get('SETUP_COMMAND') or '').strip()
 TEST_GLOB = os.environ.get('TEST_GLOB') or r'(^|/)tests?/|(^|/)__tests__/'
@@ -64,12 +68,16 @@ DENIED_PREFIXES = ('.git/', '.github/', '.agentsmarket/')
 
 # A test is code the model wrote. It gets no token, no provider key and no
 # file the next step reads: the env it inherits is the one it needs, not the
-# one this workflow happens to have.
+# one this workflow happens to have. The artifact paths are removed too: the
+# test must not be able to find or write the files the gate publishes.
 LEAKED = (
     'GH_TOKEN', 'GITHUB_TOKEN', 'ACTIONS_RUNTIME_TOKEN',
     'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL',
     'GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STATE',
-    'GITHUB_STEP_SUMMARY', 'MINIMAX_API_KEY', 'OPENROUTER_API_KEY',
+    'GITHUB_STEP_SUMMARY', 'GATE_OUTPUT_DIR', 'RESULT_FILE',
+    'FINDING_FILE', 'INPUTS_FILE', 'FAILURE_FILE', 'RECEIPT_FILE',
+    'PATCH_DIR', 'VERIFIED_DIR', 'PREVIOUS_FILE',
+    'MINIMAX_API_KEY', 'OPENROUTER_API_KEY', 'OPENCODE_API_KEY',
     'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'REPLICATE_API_TOKEN',
 )
 
@@ -129,9 +137,46 @@ receipt = {
 }
 
 
+def write_private(path: Path, text: str) -> None:
+    """Write a file only this user can read, creating its directory 0700."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as handle:
+        handle.write(text)
+    os.chmod(path, 0o600)
+
+
 def write_receipt():
-    RECEIPT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    RECEIPT_FILE.write_text(json.dumps(receipt, indent=2) + '\n')
+    write_private(RECEIPT_FILE, json.dumps(receipt, indent=2) + '\n')
+
+
+def run_command(command: str, *, cwd: Path, env: dict, timeout: int = 1800):
+    """Run a shell command in its own process group, and leave no stragglers.
+
+    The test is model-written code under the same user as the gate. A child
+    it spawns into the background must not outlive the run and write into a
+    file the gate publishes, so the whole group is killed when the command
+    ends or times out.
+    """
+    proc = subprocess.Popen(
+        command, shell=True, text=True, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, start_new_session=True, cwd=cwd, env=env,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        out, err = proc.communicate()
+        return subprocess.CompletedProcess(command, 124, out, err)
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    return subprocess.CompletedProcess(command, proc.returncode, out, err)
 
 
 def emit(name, value):
@@ -390,21 +435,23 @@ def main() -> int:
     receipt['test']['path'] = test_rel or next(
         (rel for rel, _, _ in spans if is_test(rel)), None)
 
+    test_tmp = Path(tempfile.mkdtemp(
+        prefix='loop-test-', dir=os.environ.get('RUNNER_TEMP') or None))
+    test_tmp.chmod(0o700)
     run_env = dict(os.environ)
     # A self-hosted /tmp is often a small tmpfs: a pnpm install fills it and
-    # dies with ENOSPC while the workspace volume has room.
-    if run_env.get('RUNNER_TEMP'):
-        run_env['TMPDIR'] = run_env['RUNNER_TEMP']
+    # dies with ENOSPC while the workspace volume has room. The test gets a
+    # directory of its own, not the one the gate's artifacts live in.
+    run_env['TMPDIR'] = str(test_tmp)
     for leaked in LEAKED:
         run_env.pop(leaked, None)
-    options = dict(cwd=WORK, shell=True, text=True, capture_output=True,
-                   timeout=1800, env=run_env)
+    options = dict(cwd=WORK, env=run_env)
 
     if SETUP_COMMAND:
-        done = subprocess.run(SETUP_COMMAND, **options)
+        done = run_command(SETUP_COMMAND, **options)
         if done.returncode != 0:
             fail('the setup command failed', (done.stdout + done.stderr)[-4000:])
-    tests = subprocess.run(TEST_COMMAND, **options)
+    tests = run_command(TEST_COMMAND, **options)
     receipt['gate']['green']['exit'] = tests.returncode
     if tests.returncode != 0:
         detail = (tests.stdout + tests.stderr)[-4000:]
@@ -427,11 +474,11 @@ def main() -> int:
             path.write_text(original[rel])
         try:
             if SETUP_COMMAND:
-                done = subprocess.run(SETUP_COMMAND, **options)
+                done = run_command(SETUP_COMMAND, **options)
                 if done.returncode != 0:
                     fail('the setup command fails on the old code',
                          (done.stdout + done.stderr)[-4000:])
-            before = subprocess.run(TEST_COMMAND, **options)
+            before = run_command(TEST_COMMAND, **options)
         finally:
             for rel, text in reverted.items():
                 (ROOT / rel).write_text(text)
@@ -464,8 +511,10 @@ def main() -> int:
         subprocess.run(['git', '-C', str(ROOT), 'add', '-N', '--', rel], check=False)
     diff = subprocess.run(['git', '-C', str(ROOT), 'diff', '--no-color'],
                           capture_output=True, text=True).stdout
-    Path('/tmp/changed.txt').write_text('\n'.join(dict.fromkeys(APPLIED + CREATED)) + '\n')
-    Path('/tmp/fix.diff').write_text(diff)
+    GATE_OUTPUT_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_private(GATE_OUTPUT_DIR / 'changed.txt',
+                  '\n'.join(dict.fromkeys(APPLIED + CREATED)) + '\n')
+    write_private(GATE_OUTPUT_DIR / 'fix.diff', diff)
 
     patch_hash = hashlib.sha256(diff.encode()).hexdigest()
     receipt['patch'] = {
@@ -498,7 +547,7 @@ def main() -> int:
         '',
         f"<!-- agentsmarket-fix-issue:{os.environ['ISSUE_NUMBER']} -->",
     ])
-    Path('/tmp/result.json').write_text(json.dumps({
+    write_private(GATE_OUTPUT_DIR / 'result.json', json.dumps({
         'title': title,
         'body': body,
         'branch': f"agentsmarket/fix-{finding['id'][:12]}",
@@ -526,7 +575,7 @@ def fail(reason: str, detail: str = ''):
     comment is the only thing a human reads: it has to name what failed.
     """
     revert()
-    FAILURE_FILE.write_text(json.dumps({
+    write_private(FAILURE_FILE, json.dumps({
         'reason': reason,
         'detail': detail[:4000],
         # The failing tests, in the runner's own words. The comment on the

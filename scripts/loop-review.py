@@ -109,7 +109,7 @@ def model_config(model: str, keys: dict, path: Path) -> dict:
         error(f'LAZY_REVIEW_MODEL must be <provider>/<model>, got {model!r}')
         raise SystemExit(1)
     provider_name = model.split('/', 1)[0]
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     config = json.loads(path.read_text()) if path.exists() else {}
     config.setdefault('$schema', 'https://opencode.ai/config.json')
     providers = config.setdefault('provider', {})
@@ -163,7 +163,10 @@ def model_config(model: str, keys: dict, path: Path) -> dict:
               'configures minimax, openrouter and opencode-go')
         raise SystemExit(1)
 
-    path.write_text(json.dumps(config, indent=2))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as handle:
+        handle.write(json.dumps(config, indent=2))
+    path.chmod(0o600)
     print(f'model: {model} (provider {provider_name})')
     return config
 
@@ -374,6 +377,14 @@ def write_summary(lines: list[str]) -> None:
 FIX_PR = re.compile(r'<!-- agentsmarket-fix-issue:(\d+) -->')
 REFUSAL = re.compile(r'<!-- agentsmarket-refusal: (.*?) -->', re.S)
 AUDIT_LABEL = 'agentsmarket-audit:'
+BOT_AUTHORS = ('github-actions[bot]', 'github-actions', 'app/github-actions')
+
+
+def trusted_comment(comment: dict) -> bool:
+    """Only the loop's own comments may steer a refusal decision."""
+    author = comment.get('author')
+    login = author.get('login') if isinstance(author, dict) else ''
+    return login in BOT_AUTHORS
 
 
 def open_fix_issues(repo: str) -> list[str]:
@@ -425,11 +436,17 @@ def answerable(reasons: list[str]) -> bool:
 
 
 def issue_refusals(repo: str, issue: str) -> list[str]:
-    out = subprocess.check_output([
+    raw = subprocess.check_output([
         'gh', 'issue', 'view', issue, '--repo', repo,
-        '--json', 'comments', '--jq', '.comments[].body',
+        '--json', 'comments',
     ], text=True)
-    return refusal_reasons(out)
+    try:
+        comments = json.loads(raw or '{}').get('comments') or []
+    except ValueError:
+        return []
+    text = '\n'.join(str(comment.get('body') or '') for comment in comments
+                     if isinstance(comment, dict) and trusted_comment(comment))
+    return refusal_reasons(text)
 
 
 def dispatch() -> int:

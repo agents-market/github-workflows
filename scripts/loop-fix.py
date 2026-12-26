@@ -45,6 +45,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -94,14 +95,20 @@ GATE_FILE = Path(os.environ.get('GATE_FILE')
 VERDICT_FILE = Path(os.environ.get('VERDICT_FILE')
                     or (Path(os.environ.get('RUNNER_TEMP') or '/tmp') / 'loop-verdict.py'))
 
-# The gate writes the diff, the changed files and the pull request text at
-# fixed paths; it does not take them from the environment. The verify job
-# copies them out of there into the artifact it uploads.
-GATE_OUTPUTS = {
-    'result.json': Path('/tmp/result.json'),
-    'changed.txt': Path('/tmp/changed.txt'),
-    'fix.diff': Path('/tmp/fix.diff'),
-}
+# The gate writes the diff, the changed files and the pull request text into
+# its output directory; it does not take them from the environment. The verify
+# job creates a private directory for the run and copies the files out of
+# there into the artifact it uploads, after the gate has passed.
+GATE_DIR = Path(os.environ.get('GATE_OUTPUT_DIR')
+                or (Path(os.environ.get('RUNNER_TEMP') or '/tmp') / 'loop-gate'))
+
+
+def gate_outputs(directory: Path | None = None) -> dict[str, Path]:
+    base = Path(directory) if directory else GATE_DIR
+    return {name: base / name for name in ('result.json', 'changed.txt', 'fix.diff')}
+
+
+GATE_OUTPUTS = gate_outputs()
 
 # The receipt the gate writes: one JSON per run, and it survives the log.
 RECEIPT_FILE = Path(os.environ.get('RECEIPT_FILE') or '/tmp/loop-receipt.json')
@@ -163,8 +170,13 @@ SECRET_NAMES = (
     'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'REPLICATE_API_TOKEN',
     'ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
     'ACTIONS_ID_TOKEN_REQUEST_URL',
-    'GITHUB_ENV', 'GITHUB_PATH', 'GITHUB_STATE', 'GITHUB_STEP_SUMMARY',
+    'GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STATE',
+    'GITHUB_STEP_SUMMARY',
 )
+
+# The comments the loop itself writes. `gh issue view` normalises the app's
+# login to `github-actions`; the API and some clients keep the `[bot]` form.
+BOT_AUTHORS = ('github-actions[bot]', 'github-actions', 'app/github-actions')
 
 # The environment the gate runs in, and therefore the environment the model's
 # test runs in. It is built by name rather than inherited: a job that holds a
@@ -198,6 +210,31 @@ def emit_plain(name: str, value: str) -> None:
         return
     with open(path, 'a') as f:
         f.write(f'{name}={value}\n')
+
+
+def read_step_outputs(path: Path) -> dict[str, str]:
+    """The outputs a child process wrote to its own GITHUB_OUTPUT file."""
+    try:
+        lines = path.read_text(errors='replace').splitlines()
+    except OSError:
+        return {}
+    outputs: dict[str, str] = {}
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if '<<' in line:
+            name, _, delimiter = line.partition('<<')
+            body: list[str] = []
+            index += 1
+            while index < len(lines) and lines[index] != delimiter:
+                body.append(lines[index])
+                index += 1
+            outputs[name] = '\n'.join(body)
+        elif '=' in line:
+            name, _, value = line.partition('=')
+            outputs[name] = value
+        index += 1
+    return outputs
 
 
 def say(text: str) -> None:
@@ -568,6 +605,13 @@ def read_finding(body: str, labels: list[str]) -> tuple[dict | None, str]:
     return finding, audit[0]
 
 
+def trusted_comment(comment: dict) -> bool:
+    """Whether the loop itself wrote this comment, not a stranger."""
+    author = comment.get('author')
+    login = author.get('login') if isinstance(author, dict) else ''
+    return login in BOT_AUTHORS
+
+
 def skip_comment(label: str, comments: list[dict]) -> str:
     """The comment an old issue gets, or '' when it needs none.
 
@@ -577,7 +621,8 @@ def skip_comment(label: str, comments: list[dict]) -> str:
     """
     if label != NO_FINDING_BLOCK:
         return ''
-    if any(SKIP_MARKER in (comment.get('body') or '') for comment in comments):
+    if any(trusted_comment(comment) and SKIP_MARKER in (comment.get('body') or '')
+           for comment in comments):
         return ''
     return ('This issue was filed by an older audit and has no machine-readable '
             'finding block, so the loop did not start a fix. Refile the finding '
@@ -589,10 +634,15 @@ def last_refusal(comments: list[dict]) -> str:
     """The reason the last refusal left on the issue, or ''.
 
     A refusal is a comment the loop wrote; the marker is how the next run
-    finds it among the comments a human wrote too.
+    finds it among the comments a human wrote too. Only comments authored by
+    the GitHub Actions bot count: a stranger can copy the marker into a
+    comment, and a public repository must not let that steer the next prompt
+    or silence a retry.
     """
     reason = ''
     for comment in comments:
+        if not trusted_comment(comment):
+            continue
         for match in REFUSAL_MARKER.finditer(comment.get('body') or ''):
             reason = match.group(1).strip()
     return reason
@@ -1152,7 +1202,8 @@ OLD_CODE_REFUSALS = (
 )
 
 
-def refusal_advice(reason: str, failure: dict) -> str:
+def refusal_advice(reason: str, failure: dict,
+                   receipt_path: Path | None = None) -> str:
     """Which test and class the gate refused, and what would prove the fix.
 
     The gate's reason is one stable sentence per rule so the stats can count
@@ -1163,7 +1214,7 @@ def refusal_advice(reason: str, failure: dict) -> str:
     if not reason.startswith(OLD_CODE_REFUSALS):
         return ''
     try:
-        receipt = json.loads(RECEIPT_FILE.read_text())
+        receipt = json.loads((receipt_path or RECEIPT_FILE).read_text())
         red = receipt['gate']['red']
     except (OSError, ValueError, KeyError, TypeError):
         return ''
@@ -1184,7 +1235,8 @@ def refusal_advice(reason: str, failure: dict) -> str:
     return ' '.join(parts)
 
 
-def failure_reason() -> str:
+def failure_reason(failure_path: Path | None = None,
+                   receipt_path: Path | None = None) -> str:
     """Why the gate said no, or the fallback the workflow used.
 
     The refusal travels to the next attempt as text in the issue comment, so
@@ -1195,7 +1247,7 @@ def failure_reason() -> str:
     `ReferenceError: logger is not defined`, and the next one did not know it.
     """
     try:
-        failure = json.loads(FAILURE_FILE.read_text())
+        failure = json.loads((failure_path or FAILURE_FILE).read_text())
         reason = str(failure['reason'])
         detail = str(failure.get('detail') or '')
     except (OSError, ValueError, KeyError, TypeError):
@@ -1204,7 +1256,7 @@ def failure_reason() -> str:
     if match:
         line = ' '.join(match.group(0).split())
         reason = f'{reason} — {line[:240]}'
-    advice = refusal_advice(reason, failure)
+    advice = refusal_advice(reason, failure, receipt_path)
     return f'{reason}\n\n{advice}' if advice else reason
 
 
@@ -1270,7 +1322,7 @@ def fix() -> int:
     if not answer:
         reason = failure_reason()
         emit_plain('pr_ready', 'false')
-        emit_plain('reason', reason)
+        emit('reason', reason)
         notice(reason)
         return 0
     finding = json.loads(FINDING_FILE.read_text())
@@ -1297,7 +1349,7 @@ def patch() -> int:
         reason = (str(stop.code) if isinstance(stop.code, str)
                   else 'the finding cannot be fixed')
         emit_plain('pr_ready', 'false')
-        emit_plain('reason', reason)
+        emit('reason', reason)
         notice(reason)
         return 0
     return fix()
@@ -1378,7 +1430,31 @@ def gate_identity(verified: Path) -> dict:
     return {'ref': str(recorded.get('ref') or ref), 'sha': str(recorded.get('sha') or '')}
 
 
-def package_manager() -> int:
+def uses_pnpm(root: Path) -> bool:
+    """Whether this repository needs pnpm on PATH.
+
+    corepack reads `packageManager` from package.json and, when it is unset,
+    downloads whatever pnpm is current: a transitive download in a job that
+    holds a write token. A repository that uses npm (a package-lock.json and
+    no pnpm marker) needs no package manager put on PATH, so it is not asked
+    to fetch one.
+    """
+    if (root / 'pnpm-lock.yaml').is_file():
+        return True
+    package = root / 'package.json'
+    if package.is_file():
+        try:
+            data = json.loads(package.read_text())
+        except (OSError, ValueError):
+            data = {}
+        if isinstance(data, dict) and str(data.get('packageManager') or '').startswith('pnpm'):
+            return True
+    commands = ' '.join(os.environ.get(name, '') for name in
+                        ('TEST_COMMAND', 'SETUP_COMMAND'))
+    return bool(re.search(r'\bpnpm\b', commands))
+
+
+def package_manager(root: Path | None = None) -> int:
     """Put a package manager on PATH, the way the runner's own node does.
 
     The job's PATH is not the host's PATH: one of this runner's instances
@@ -1391,6 +1467,10 @@ def package_manager() -> int:
     a test command like `pnpm test` needs the package manager. It needs
     nothing else — no CLI, no identity, and no key.
     """
+    workspace = Path(root) if root is not None else WORKSPACE
+    if not uses_pnpm(workspace):
+        notice('no pnpm in this repository; corepack is not needed')
+        return 0
     runner_temp = Path(os.environ.get('RUNNER_TEMP') or '/tmp')
     binaries = runner_temp / 'bin'
     binaries.mkdir(parents=True, exist_ok=True)
@@ -1502,6 +1582,11 @@ def verify() -> int:
     needs, and they are written into the verified directory for it to
     download.
 
+    The gate runs in a private directory of its own, not the shared /tmp:
+    the test is code the model wrote, and it runs under the same user as
+    the gate. Its output step file is a file this job gives it, so the real
+    `GITHUB_OUTPUT` never reaches the gate or the test.
+
     A refusal is not an exception: the reason is the step output, and the
     job fails so that nothing downstream runs.
     """
@@ -1513,12 +1598,25 @@ def verify() -> int:
         # comes back with it: one ref, one place, and the receipt names the
         # code that ran.
         fetched = fetch_gate()
+    runner_temp = Path(os.environ.get('RUNNER_TEMP') or '/tmp')
+    runner_temp.mkdir(parents=True, exist_ok=True)
+    runtime = Path(tempfile.mkdtemp(prefix='loop-gate-', dir=str(runner_temp)))
+    runtime.chmod(0o700)
+    gate_out = runtime / 'out'
+    gate_out.mkdir(mode=0o700)
+    gate_receipt = runtime / 'loop-receipt.json'
+    gate_failure = runtime / 'last-failure.json'
+    gate_output = runtime / 'github-output'
+    gate_output.write_text('')
+    gate_output.chmod(0o600)
     gate_env = clean_env({
         'RESULT_FILE': str(stage / 'result.json'),
         'FINDING_FILE': str(stage / 'finding.json'),
         'INPUTS_FILE': str(stage / 'lazy-fix-inputs.json'),
-        'FAILURE_FILE': str(FAILURE_FILE),
-        'RECEIPT_FILE': str(RECEIPT_FILE),
+        'FAILURE_FILE': str(gate_failure),
+        'RECEIPT_FILE': str(gate_receipt),
+        'GATE_OUTPUT_DIR': str(gate_out),
+        'GITHUB_OUTPUT': str(gate_output),
         'TEST_COMMAND': manifest['test_command'],
         'SETUP_COMMAND': manifest['setup_command'],
         'WORKING_DIR': manifest['working_directory'],
@@ -1540,8 +1638,8 @@ def verify() -> int:
     verified.mkdir(parents=True, exist_ok=True)
     # The receipt is written whether the gate passed or refused, and it is
     # the only record of what the gate saw: it is copied out either way.
-    if RECEIPT_FILE.is_file():
-        shutil.copyfile(RECEIPT_FILE, verified / 'loop-receipt.json')
+    if gate_receipt.is_file():
+        shutil.copyfile(gate_receipt, verified / 'loop-receipt.json')
     # Which commit the gate was fetched at. The fetch is what says: a
     # lookup made after the run can name a commit that did not run, and
     # `latest` is a tag that moves.
@@ -1552,14 +1650,18 @@ def verify() -> int:
             f'the receipt records null for the ref {gate_ref}')
     (verified / 'gate.json').write_text(
         json.dumps({'ref': gate_ref, 'sha': sha or None}) + '\n')
+    outputs = read_step_outputs(gate_output)
+    if outputs.get('proposal'):
+        emit('proposal', outputs['proposal'])
     if not passed:
-        reason = failure_reason()
+        reason = failure_reason(gate_failure, gate_receipt)
         emit_plain('pr_ready', 'false')
-        emit_plain('reason', reason)
+        emit('reason', reason)
         notice(reason)
         return 1
+    paths = gate_outputs(gate_out)
     for name in ('result.json', 'changed.txt', 'fix.diff'):
-        shutil.copyfile(GATE_OUTPUTS[name], verified / name)
+        shutil.copyfile(paths[name], verified / name)
     result = json.loads((verified / 'result.json').read_text())
     # The gate wrote `pr_ready` and `diff` to the step outputs itself; the
     # branch is the one thing it does not, and the publish job needs it.
@@ -1777,6 +1879,81 @@ def proposal_text(reason: str, url: str) -> str:
             f'then can a patch rung run. The run is at {run_url()}.')
 
 
+PUBLISH_DENIED_PREFIXES = ('.git/', '.github/', '.agentsmarket/', 'scripts/')
+PUBLISH_DENIED_PATHS = ('package.json', 'package-lock.json')
+BRANCH_NAME = re.compile(r'^agentsmarket/fix-[A-Za-z0-9][A-Za-z0-9._-]*$')
+
+
+def clean_publish_path(value) -> str:
+    rel = str(value or '').replace('\\', '/').strip()
+    while rel.startswith('./'):
+        rel = rel[2:]
+    if not rel or rel.startswith('/') or '..' in Path(rel).parts:
+        return ''
+    return rel
+
+
+def publish_path_allowed(value) -> bool:
+    rel = clean_publish_path(value)
+    if not rel:
+        return False
+    if any(rel == prefix.rstrip('/') or rel.startswith(prefix)
+           for prefix in PUBLISH_DENIED_PREFIXES):
+        return False
+    return rel not in PUBLISH_DENIED_PATHS
+
+
+def publish_branch_ok(value) -> bool:
+    return (isinstance(value, str) and bool(BRANCH_NAME.fullmatch(value))
+            and '..' not in value and not value.endswith('.lock'))
+
+
+def diff_paths(diff: str) -> tuple[list[str], str]:
+    """Every path the verified diff touches, or why git cannot read it."""
+    if not diff.strip():
+        return [], ''
+    done = subprocess.run(['git', 'apply', '--numstat', '-z', '-'],
+                          input=diff, text=True, capture_output=True)
+    if done.returncode != 0:
+        return [], ('the verified patch is not a diff git can read: '
+                    f'{done.stderr.strip()[:200]}')
+    paths: list[str] = []
+    for record in done.stdout.split('\0'):
+        if not record:
+            continue
+        parts = record.split('\t', 2)
+        if len(parts) == 3 and parts[2]:
+            paths.append(parts[2])
+    # A rename's old path is not in --numstat; it has to travel with the
+    # change, or moving a denied path out of `scripts/` would slip through.
+    for match in re.finditer(r'^(?:rename|copy) (?:from|to) (.+)$', diff, re.M):
+        value = match.group(1).strip()
+        if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+            value = value[1:-1]
+        paths.append(value)
+    return paths, ''
+
+
+def publish_paths_problem(result: dict, changed_text: str, diff: str) -> str:
+    """Why the verified artifact may not be applied and pushed, or ''."""
+    branch = result.get('branch')
+    if not publish_branch_ok(branch):
+        return f"the patch's branch is not one the loop may push: {branch!r}"
+    files = result.get('files')
+    if not isinstance(files, list):
+        return 'the patch carries no list of changed files'
+    changed = [line.strip() for line in changed_text.splitlines() if line.strip()]
+    touched, diff_error = diff_paths(diff)
+    if diff_error:
+        return diff_error
+    denied = sorted({str(value) for value in [*files, *changed, *touched]
+                     if not publish_path_allowed(value)})
+    if denied:
+        return ('the patch touches paths the loop may not publish: '
+                + ', '.join(denied))
+    return ''
+
+
 def publish() -> int:
     """Apply the verified diff, push the branch and open the draft.
 
@@ -1812,6 +1989,14 @@ def publish() -> int:
     result = json.loads((verified / 'result.json').read_text())
     changed_text = (verified / 'changed.txt').read_text()
     diff = (verified / 'fix.diff').read_text()
+    # The artifact crossed a job boundary and was written by the gate in a
+    # job that ran the model's test. Validate what it names before git apply
+    # or push: the branch is ours, and no changed path may be a workflow,
+    # the policy, the package manifests or a script.
+    problem = publish_paths_problem(result, changed_text, diff)
+    if problem:
+        error(problem)
+        return 1
     # The gate wrote the diff against the base commit; this job starts from
     # it, so the patch applies cleanly or not at all.
     applied = subprocess.run(['git', 'apply', '--whitespace=nowarn', '-'],

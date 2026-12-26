@@ -558,7 +558,12 @@ paths:
               and loop_fix.SKIP_MARKER in body, body)
         check('  the comment is written once',
               loop_fix.skip_comment(loop_fix.NO_FINDING_BLOCK,
-                                    [{'body': body}]) == '')
+                                    [{'author': {'login': 'github-actions'},
+                                      'body': body}]) == '')
+        check('  a stranger cannot suppress the comment',
+              loop_fix.skip_comment(loop_fix.NO_FINDING_BLOCK,
+                                    [{'author': {'login': 'stranger'},
+                                      'body': body}]) != '')
         check('  other skips are not commented',
               loop_fix.skip_comment('not an agentsmarket-audit issue', []) == '')
 
@@ -625,8 +630,9 @@ paths:
         check('a finding whose file is not there is a refusal the issue can read',
               done.returncode == 0
               and 'pr_ready=false' in written
-              and ('reason=the finding points at a file that is not in the checkout: '
-                   'src/gone.ts') in written,
+              and ('reason<<AGENTSMARKET_EOF\n'
+                   'the finding points at a file that is not in the checkout: '
+                   'src/gone.ts\nAGENTSMARKET_EOF') in written,
               done.stdout + done.stderr + written)
 
     @case('the inputs carry the mode the policy chose')
@@ -1315,7 +1321,8 @@ paths:
             'with open(os.environ["GH_LOG"], "a") as f:\n'
             '    f.write(" ".join(sys.argv[1:]) + "\\n")\n'
             'if "--json" in sys.argv and "comments" in sys.argv:\n'
-            '    print(\'{"comments": [{"body": "<!-- agentsmarket-refusal: '
+            '    print(\'{"comments": [{"author": {"login": "github-actions"}, '
+            '"body": "<!-- agentsmarket-refusal: '
             'the tests fail on the patch: tests/a.test.ts > it fails -->"}]}\')\n')
         (bin_dir / 'gh').chmod(0o755)
         env = {name: value for name, value in os.environ.items() if name != 'GITHUB_OUTPUT'}
@@ -1496,6 +1503,7 @@ paths:
             'MINIMAX_API_KEY': 'minimax-canary',
             'OPENROUTER_API_KEY': 'openrouter-canary',
             'OPENCODE_API_KEY': 'opencode-canary',
+            'GITHUB_OUTPUT': 'output-canary',
         }
         saved = {name: os.environ.get(name) for name in canaries}
         os.environ.update(canaries)
@@ -1535,7 +1543,8 @@ paths:
         # scrub found that one. The split is what puts the key out of the
         # job, and this is what says the job hands the test nothing.
         canaries = ('GH_TOKEN', 'GITHUB_TOKEN', 'MINIMAX_API_KEY',
-                    'OPENROUTER_API_KEY', 'OPENCODE_API_KEY')
+                    'OPENROUTER_API_KEY', 'OPENCODE_API_KEY',
+                    'LOOP_TEST_CANARY_API_KEY')
         repo = tmp / 'repo'
         (repo / 'tests').mkdir(parents=True)
         (repo / 'calc.py').write_text('def discount(price):\n    return price\n')
@@ -1906,6 +1915,179 @@ paths:
              loop_fix.open_pull_request) = saved_funcs
         check('a canary path reaches the merge',
               code == 0 and 'merge' in done, str(done))
+
+    @case('a refusal is read only from the bot')
+    def _(tmp: Path) -> None:
+        stranger = {'author': {'login': 'stranger'},
+                    'body': '<!-- agentsmarket-refusal: the tests fail on the patch -->'}
+        bot = {'author': {'login': 'github-actions'},
+               'body': '<!-- agentsmarket-refusal: the test passes on the old code too -->'}
+        bot_api = {'author': {'login': 'github-actions[bot]'},
+                   'body': '<!-- agentsmarket-refusal: the finding is not real in the current checkout -->'}
+        check('a refusal is read only from the bot',
+              loop_fix.last_refusal([stranger]) == ''
+              and loop_fix.last_refusal([stranger, bot]) == 'the test passes on the old code too'
+              and loop_fix.last_refusal([bot_api]) == 'the finding is not real in the current checkout',
+              str(loop_fix.last_refusal([stranger, bot])))
+
+    @case('corepack is not run for an npm-only repository')
+    def _(tmp: Path) -> None:
+        repo = tmp / 'repo'
+        repo.mkdir()
+        (repo / 'package.json').write_text('{"name": "x"}\n')
+        (repo / 'package-lock.json').write_text('{}\n')
+        bin_dir = tmp / 'bin'
+        bin_dir.mkdir()
+        marker = tmp / 'corepack-called'
+        (bin_dir / 'corepack').write_text(
+            '#!/bin/sh\necho called > "$MARKER"\nexit 1\n')
+        (bin_dir / 'corepack').chmod(0o755)
+        saved = {name: os.environ.get(name) for name in
+                 ('PATH', 'MARKER', 'TEST_COMMAND', 'SETUP_COMMAND')}
+        os.environ['PATH'] = f'{bin_dir}:{os.environ["PATH"]}'
+        os.environ['MARKER'] = str(marker)
+        os.environ.pop('TEST_COMMAND', None)
+        os.environ.pop('SETUP_COMMAND', None)
+        try:
+            code = loop_fix.package_manager(repo)
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        check('corepack is not run for an npm-only repository',
+              code == 0 and not marker.exists(), f'{code} {marker.exists()}')
+        check('  a repository with a pnpm lockfile asks for it',
+              loop_fix.uses_pnpm(repo) is False)
+        (repo / 'pnpm-lock.yaml').write_text('lockfileVersion: 9\n')
+        check('  a pnpm lockfile asks for it',
+              loop_fix.uses_pnpm(repo) is True)
+
+    @case('the publish job refuses a branch outside the loop prefix')
+    def _(tmp: Path) -> None:
+        diff = '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-const a = 1;\n+const a = 2;\n'
+        clean = dict(REVIEW_PASSED, review_finding_counts='{}',
+                     review_max_severity='')
+        env, repo, log = publish_fixture(
+            tmp, 'review:\n  block_on: [must_fix]\n', clean, diff=diff)
+        result_file = Path(env['VERIFIED_DIR']) / 'result.json'
+        result = json.loads(result_file.read_text())
+        result['branch'] = 'feature/x'
+        result_file.write_text(json.dumps(result))
+        done = subprocess.run([sys.executable, str(FIX), 'publish'], env=env,
+                              capture_output=True, text=True, cwd=repo)
+        out = done.stdout + done.stderr
+        check('the publish job refuses a branch outside the loop prefix',
+              done.returncode != 0 and 'branch' in out
+              and not (repo / '.git').exists(), out)
+
+    @case('the publish job refuses a diff that touches a protected path')
+    def _(tmp: Path) -> None:
+        diff = ('diff --git a/scripts/x.sh b/scripts/x.sh\n'
+                'new file mode 100644\n'
+                '--- /dev/null\n'
+                '+++ b/scripts/x.sh\n'
+                '@@ -0,0 +1 @@\n'
+                '+echo hi\n')
+        clean = dict(REVIEW_PASSED, review_finding_counts='{}',
+                     review_max_severity='')
+        env, repo, _ = publish_fixture(
+            tmp, 'review:\n  block_on: [must_fix]\n', clean, diff=diff)
+        result_file = Path(env['VERIFIED_DIR']) / 'result.json'
+        result = json.loads(result_file.read_text())
+        result['files'] = ['a.ts']
+        result_file.write_text(json.dumps(result))
+        (Path(env['VERIFIED_DIR']) / 'changed.txt').write_text('a.ts\n')
+        done = subprocess.run([sys.executable, str(FIX), 'publish'], env=env,
+                              capture_output=True, text=True, cwd=repo)
+        out = done.stdout + done.stderr
+        check('the publish job refuses a diff that touches a protected path',
+              done.returncode != 0 and 'scripts/x.sh' in out
+              and not (repo / '.git').exists(), out)
+
+    @case('a protected path cannot be listed as a changed file')
+    def _(tmp: Path) -> None:
+        problems = {}
+        for rel in ('.github/workflows/ci.yml', '.agentsmarket/loop.yaml',
+                    'scripts/build.js', 'package.json', 'package-lock.json',
+                    '../outside.ts', '/abs.ts'):
+            problems[rel] = loop_fix.publish_paths_problem(
+                {'branch': 'agentsmarket/fix-abc', 'files': [rel]},
+                rel + '\n', '')
+        check('a protected path cannot be listed as a changed file',
+              all(problems.values()), str(problems))
+        allowed = loop_fix.publish_paths_problem(
+            {'branch': 'agentsmarket/fix-abc', 'files': ['src/a.ts']},
+            'src/a.ts\n', '')
+        check('  an ordinary source change is allowed', allowed == '', allowed)
+
+    @case('a rename out of a protected path is refused')
+    def _(tmp: Path) -> None:
+        diff = ('diff --git a/scripts/x.sh b/src/y.ts\n'
+                'similarity index 100%\n'
+                'rename from scripts/x.sh\n'
+                'rename to src/y.ts\n')
+        problem = loop_fix.publish_paths_problem(
+            {'branch': 'agentsmarket/fix-abc', 'files': ['src/y.ts']},
+            'src/y.ts\n', diff)
+        check('a rename out of a protected path is refused',
+              'scripts/x.sh' in problem, problem)
+
+    @case('the verify job isolates the gate outputs and forwards a proposal')
+    def _(tmp: Path) -> None:
+        stage = tmp / 'patch'
+        stage.mkdir()
+        verified = tmp / 'verified'
+        (stage / 'verify.json').write_text(json.dumps({
+            'test_command': 'python3 -m unittest', 'setup_command': '',
+            'working_directory': '.', 'test_glob': r'(^|/)tests?/',
+            'require_test': 'true', 'test_failure': 'assertion',
+            'issue_number': '7', 'autonomy': 'propose', 'path_rule': '',
+            'path_policy_sha': '',
+        }))
+        (stage / 'result.json').write_text('{}')
+        (stage / 'finding.json').write_text('{}')
+        (stage / 'lazy-fix-inputs.json').write_text('{}')
+        fake_gate = tmp / 'fake-gate.py'
+        fake_gate.write_text(r'''#!/usr/bin/env python3
+import json, os, pathlib
+out = pathlib.Path(os.environ["GATE_OUTPUT_DIR"])
+out.mkdir(parents=True, exist_ok=True)
+(out / "result.json").write_text(json.dumps({"title": "fix: t", "body": "b", "branch": "agentsmarket/fix-abc", "diff": "", "files": ["a.ts"]}))
+(out / "changed.txt").write_text("a.ts\n")
+(out / "fix.diff").write_text("")
+(out / "env.json").write_text(json.dumps({"output": os.environ["GITHUB_OUTPUT"]}))
+pathlib.Path(os.environ["RECEIPT_FILE"]).write_text(json.dumps({"schema": 1, "gate": {"result": "pass"}}))
+with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+    f.write("proposal<<AGENTSMARKET_EOF\n" + json.dumps({"adr": {"problem": "p"}}) + "\nAGENTSMARKET_EOF\n")
+    f.write("pr_ready<<AGENTSMARKET_EOF\ntrue\nAGENTSMARKET_EOF\n")
+''')
+        real_out = tmp / 'real-output'
+        real_out.write_text('')
+        env = dict(os.environ)
+        env.update({
+            'PATCH_DIR': str(stage),
+            'VERIFIED_DIR': str(verified),
+            'RUNNER_TEMP': str(tmp),
+            'GATE_FILE': str(fake_gate),
+            'GITHUB_OUTPUT': str(real_out),
+            'LOOP_GATE_REF': 'd' * 40,
+        })
+        done = subprocess.run([sys.executable, str(FIX), 'verify'], env=env,
+                              capture_output=True, text=True, cwd=tmp)
+        written = real_out.read_text()
+        private = list(tmp.glob('loop-gate-*/out/env.json'))
+        see = json.loads(private[0].read_text()) if private else {}
+        check('the verify job isolates the gate outputs and forwards a proposal',
+              done.returncode == 0
+              and 'proposal<<AGENTSMARKET_EOF\n{"adr": {"problem": "p"}}\nAGENTSMARKET_EOF'
+              in written
+              and 'branch=agentsmarket/fix-abc' in written
+              and (verified / 'result.json').is_file()
+              and see.get('output') != str(real_out)
+              and str(see.get('output', '')).startswith(str(tmp / 'loop-gate-')),
+              done.stdout + done.stderr + written + str(see))
 
     for name, fn in cases:
         with tempfile.TemporaryDirectory() as directory:

@@ -29,13 +29,15 @@ on:
   workflow_call:
     inputs:
       audit_version:
-        description: 'Pin the security audit to this version. Unset installs whatever is current — right for repositories that own the pipelines and can fix one, wrong for repositories that want a PR check that does not move under them.'
+        description: 'Pin the security audit to this version. Defaults to the current release; an unpinned pipeline is a transitive download in a job with write access.'
         required: false
         type: string
+        default: '3.4.9'
       style_version:
         description: 'Pin the style review to this version. Two inputs, not one: the two pipelines are released on their own schedule, so a version that fits one of them does not exist for the other.'
         required: false
         type: string
+        default: '3.3.9'
       focus_area:
         description: 'Override focus_area for both pipelines. Leave unset to keep each pipeline own default.'
         required: false
@@ -55,12 +57,11 @@ on:
         default: 'false'
       cli_version:
         description: >-
-          'Install this CLI version instead of the newest. Unset installs the
-          newest, which is the point of this run: a broken release turns the
-          run red instead of reaching the pipelines unnoticed. Set it only to
-          keep testing the pipelines while a release is broken.'
+          'Install this CLI version instead of the default pin. Must be a
+          pinned semver release; latest and other floating refs are refused.'
         required: false
         type: string
+        default: '0.36.0'
       provider:
         description: >-
           'minimax, openrouter or opencode. The caller must give that
@@ -138,9 +139,10 @@ on:
   workflow_dispatch:
     inputs:
       cli_version:
-        description: 'Install this CLI version instead of the newest. Unset installs the newest.'
+        description: 'Install this CLI version instead of the default pin. Must be a pinned semver release.'
         required: false
         type: string
+        default: '0.36.0'
       provider:
         description: 'minimax (default) or openrouter. The matching key secret must exist; a missing one fails the run with its name.'
         required: false
@@ -204,12 +206,12 @@ jobs:
         # ${{ matrix.pipeline.x }} renders as nothing.
         pipeline:
           - slug: code-review-security-audit
-            version: ${{ inputs.audit_version }}
+            version: ${{ inputs.audit_version || '3.4.9' }}
             focus_area: ${{ inputs.focus_area || 'security' }}
             severity: ${{ inputs.severity || 'medium' }}
             label: security audit
           - slug: style-review
-            version: ${{ inputs.style_version }}
+            version: ${{ inputs.style_version || '3.3.9' }}
             focus_area: ${{ inputs.focus_area || 'all' }}
             severity: ${{ inputs.severity || 'low' }}
             label: style review
@@ -217,6 +219,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       # How many pipelines this run asked for. The aggregation has a list of
       # the pipelines it expects, written by hand; this is the number the
@@ -232,12 +235,18 @@ jobs:
           node-version: '22'
 
       - name: Install agentsmarket CLI
-        # @latest, deliberately. We publish the CLI; a pin here means this
-        # repository reviews itself with whatever shipped before the last thing.
-        # smoke.yml keeps proving the floor still works — this is the other
-        # half: if a new release breaks the run, our own PR review is what
-        # says so, which is the entire reason to dogfood on latest.
-        run: npm install -g @agentsmarket/cli@${{ inputs.cli_version || 'latest' }}
+        env:
+          CLI_VERSION: ${{ inputs.cli_version || '0.36.0' }}
+        run: |
+          set -euo pipefail
+          # A pinned release, never @latest: the job that runs this has write
+          # access to comments and pull requests. Validate through an env var
+          # so a caller-supplied value cannot become shell syntax.
+          if ! [[ "$CLI_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::cli_version must be a pinned semver release, got '$CLI_VERSION'"
+            exit 1
+          fi
+          npm install -g "@agentsmarket/cli@$CLI_VERSION"
 
       - name: Mint throwaway agent identity
         run: |
@@ -251,14 +260,10 @@ jobs:
           fi
           chmod 600 "$XDG_CONFIG_HOME/agentsmarket/agent.key"
 
-      # No version by default. We publish the pipelines, we can publish a fix
-      # within minutes, and a pin here means this repository reviews itself with
-      # the release before the last one — which is how it sat on a CLI old
-      # enough to ignore stage.maxTokens while the smoke test proved the next
-      # one worked. Callers who want reproducibility pass audit_version and
-      # style_version — one each, because the two are released on their own
-      # schedule and a version that fits one of them does not exist for the
-      # other.
+      # Pinned by default. The two pipelines release on their own schedule,
+      # which is why there is one input per pipeline; a caller that wants a
+      # different version passes it rather than silently receiving whatever
+      # is current.
       - name: Install pipeline from marketplace
         id: install
         env:
@@ -266,10 +271,11 @@ jobs:
           VERSION: ${{ matrix.pipeline.version }}
         run: |
           set -euo pipefail
-          # `if`, not `&&`: with `set -e` a false `&&` chain ends the step, and
-          # an unpinned install is exactly the case where VERSION is empty.
-          SPEC="$SLUG"
-          if [ -n "$VERSION" ]; then SPEC="$SLUG@$VERSION"; fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::$SLUG version must be a pinned semver release, got '$VERSION'"
+            exit 1
+          fi
+          SPEC="$SLUG@$VERSION"
           agentsmarket pipeline install "$SPEC"
           # install writes <slug>@<resolved> even when no version was asked
           # for, and pipeline_file needs that concrete name. Read it back from
@@ -328,9 +334,10 @@ jobs:
           # against the caller's repository, and a direct run on this one.
           PROVIDER: ${{ inputs.provider || vars.AI_REVIEW_PROVIDER || 'minimax' }}
           MODEL: ${{ inputs.model || vars.AI_REVIEW_MODEL }}
-          MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          # Only the active provider's key reaches the step.
+          MINIMAX_API_KEY: ${{ (inputs.provider || vars.AI_REVIEW_PROVIDER || 'minimax') == 'minimax' && secrets.MINIMAX_API_KEY || '' }}
+          OPENROUTER_API_KEY: ${{ (inputs.provider || vars.AI_REVIEW_PROVIDER || 'minimax') == 'openrouter' && secrets.OPENROUTER_API_KEY || '' }}
+          OPENCODE_API_KEY: ${{ (inputs.provider || vars.AI_REVIEW_PROVIDER || 'minimax') == 'opencode' && secrets.OPENCODE_API_KEY || '' }}
         run: |
           set -euo pipefail
           # The model and the key are one decision: the action registers one
@@ -422,11 +429,10 @@ jobs:
         # runtime bundled.
         uses: agents-market/pipeline-action@86c6830b6e71aaf8ede719eabdd695c505114899 # v0.6.7
         env:
-          # Both keys, always: the action picks the one `provider:` names. The
-          # step above already failed a run whose provider has no key.
-          MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          # Only the active provider's key reaches the action.
+          MINIMAX_API_KEY: ${{ steps.diff.outputs.provider == 'minimax' && secrets.MINIMAX_API_KEY || '' }}
+          OPENROUTER_API_KEY: ${{ steps.diff.outputs.provider == 'openrouter' && secrets.OPENROUTER_API_KEY || '' }}
+          OPENCODE_API_KEY: ${{ steps.diff.outputs.provider == 'opencode' && secrets.OPENCODE_API_KEY || '' }}
           INPUT_SEVERITY_THRESHOLD: ${{ matrix.pipeline.severity }}
         with:
           provider: ${{ steps.diff.outputs.provider }}
@@ -456,11 +462,10 @@ jobs:
         if: always() && steps.review.outcome == 'failure'
         uses: agents-market/pipeline-action@86c6830b6e71aaf8ede719eabdd695c505114899 # v0.6.7
         env:
-          # Both keys, always: the action picks the one `provider:` names. The
-          # step above already failed a run whose provider has no key.
-          MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          # Only the active provider's key reaches the action.
+          MINIMAX_API_KEY: ${{ steps.diff.outputs.provider == 'minimax' && secrets.MINIMAX_API_KEY || '' }}
+          OPENROUTER_API_KEY: ${{ steps.diff.outputs.provider == 'openrouter' && secrets.OPENROUTER_API_KEY || '' }}
+          OPENCODE_API_KEY: ${{ steps.diff.outputs.provider == 'opencode' && secrets.OPENCODE_API_KEY || '' }}
           INPUT_SEVERITY_THRESHOLD: ${{ matrix.pipeline.severity }}
         with:
           provider: ${{ steps.diff.outputs.provider }}
@@ -821,6 +826,7 @@ jobs:
           ref: ${{ job.workflow_sha }}
           sparse-checkout: scripts/thread-sync.mjs
           sparse-checkout-cone-mode: false
+          persist-credentials: false
           path: thread-sync-src
 
       # It runs before the summary comment below, because that comment says
