@@ -118,6 +118,13 @@ jobs:
       - name: The canary revert keeps its rules
         run: python3 scripts/check-loop-revert.py
 
+      # The autonomy ledger replays merged loop PRs, reverts and production
+      # deployments into promotion/demotion evidence. The observation window,
+      # the pending state without a deploy and the one-action-per-transition
+      # replay are checked here without a network or a token.
+      - name: The autonomy ledger counts clean, reverted and pending merges
+        run: python3 scripts/check-loop-ledger.py
+
       # The review half moved out of `lazy-review-daily.yml` into
       # `scripts/loop-review.py`: the model, the run, the summary and the
       # dispatch. The answer is the last JSON object in the pipeline's output,
