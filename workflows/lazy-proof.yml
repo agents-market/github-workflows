@@ -41,8 +41,6 @@ jobs:
       PROOF_TEST_COMMAND: ${{ vars.LAZY_PROOF_TEST_COMMAND }}
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      PROOF_REPORT: ${{ runner.temp }}/loop-proof.md
-      PROOF_RESULT: ${{ runner.temp }}/loop-proof.json
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,6 +63,9 @@ jobs:
           python3 -m py_compile "$RUNNER_TEMP/loop-proof.py" "$RUNNER_TEMP/loop-yield.py" "$RUNNER_TEMP/loop-gate.py"
       - name: Measure the changed tests
         id: proof
+        env:
+          PROOF_REPORT: ${{ runner.temp }}/loop-proof.md
+          PROOF_RESULT: ${{ runner.temp }}/loop-proof.json
         run: |
           set +e
           args=(run --repo-dir . --base "$BASE_SHA" --head "$HEAD_SHA" --report "$PROOF_REPORT" --out "$PROOF_RESULT")
@@ -76,12 +77,15 @@ jobs:
           exit "$code"
       - name: Write the step summary
         if: always()
+        env:
+          PROOF_REPORT: ${{ runner.temp }}/loop-proof.md
         run: |
           if [ -f "$PROOF_REPORT" ]; then cat "$PROOF_REPORT" >> "$GITHUB_STEP_SUMMARY"; fi
       - name: Comment on the pull request
         if: always() && github.event.pull_request.head.repo.full_name == github.repository
         env:
           GH_TOKEN: ${{ github.token }}
+          PROOF_REPORT: ${{ runner.temp }}/loop-proof.md
         run: |
           if [ -f "$PROOF_REPORT" ]; then
             python3 "$RUNNER_TEMP/loop-proof.py" comment \

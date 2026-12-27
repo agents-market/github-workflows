@@ -36,6 +36,10 @@ import yaml
 # not the whole expression, so `format('{0}', inputs.env)` is not a false hit.
 FORBIDDEN_IN_WITH = ("env.",)
 
+# `runner` is only available once a job has a runner; a workflow- or job-level
+# `env:` using it fails workflow validation with zero jobs.
+FORBIDDEN_IN_STATIC_ENV = ("runner.",)
+
 KNOWN_LOCAL_PREFIXES = "./", ".github/"
 
 # `${{ ... }}` is not bash: the runner replaces it before the shell sees it.
@@ -94,6 +98,13 @@ def check(path: pathlib.Path, spec: dict) -> list[str]:
             f"top-level `env:` is {type(env).__name__}, not a mapping — deleting the "
             f"last key leaves the key behind and Actions rejects the whole file"
         )
+    for key, value in (env if isinstance(env, dict) else {}).items():
+        text = str(value)
+        if "${{" in text and any(c in text for c in FORBIDDEN_IN_STATIC_ENV):
+            problems.append(
+                f"top-level `env.{key}` uses the `runner` context, which is only "
+                f"available in steps — GitHub rejects the whole workflow file"
+            )
 
     # 6. PyYAML loads the trigger key `on` as the boolean True, so `spec["on"]`
     #    finds nothing and the secrets block has to be looked up both ways.
@@ -103,6 +114,18 @@ def check(path: pathlib.Path, spec: dict) -> list[str]:
     referenced: dict[str, str] = {}
 
     for job_id, job in (spec.get("jobs") or {}).items():
+        job_env = job.get("env")
+        if job_env is not None and not isinstance(job_env, dict):
+            problems.append(
+                f"{job_id}: job-level `env:` is {type(job_env).__name__}, not a mapping"
+            )
+        for key, value in (job_env if isinstance(job_env, dict) else {}).items():
+            text = str(value)
+            if "${{" in text and any(c in text for c in FORBIDDEN_IN_STATIC_ENV):
+                problems.append(
+                    f"{job_id}: job-level `env.{key}` uses the `runner` context, "
+                    f"which is only available in steps — GitHub rejects the whole workflow file"
+                )
         for index, step in enumerate(job.get("steps") or [], start=1):
             where = f"{job_id} / step {index} ({step.get('name') or step.get('uses') or 'unnamed'})"
 
