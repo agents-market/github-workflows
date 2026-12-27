@@ -203,6 +203,30 @@ def reason(failure_file: Path) -> str:
         return ''
 
 
+def outputs(path: Path) -> dict[str, str]:
+    """The step outputs the gate wrote, whatever delimiter it chose."""
+    if not path.is_file():
+        return {}
+    lines = path.read_text().splitlines()
+    found: dict[str, str] = {}
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if '<<' in line:
+            name, _, delimiter = line.partition('<<')
+            body: list[str] = []
+            index += 1
+            while index < len(lines) and lines[index] != delimiter:
+                body.append(lines[index])
+                index += 1
+            found[name] = '\n'.join(body)
+        elif '=' in line:
+            name, _, value = line.partition('=')
+            found[name] = value
+        index += 1
+    return found
+
+
 def main() -> int:
     cases = []
 
@@ -223,7 +247,8 @@ def main() -> int:
         check('accepts a patch whose test fails on the old code',
               done.returncode == 0, done.stdout + done.stderr)
         check('  the workflow is told to open the draft',
-              'pr_ready<<AGENTSMARKET_EOF\ntrue' in output.read_text())
+              outputs(output).get('pr_ready') == 'true',
+              output.read_text() if output.is_file() else '')
         data = json.loads(receipt.read_text())
         check('  the receipt says pass', data['gate']['result'] == 'pass')
         check('  the receipt names the red class',
@@ -597,11 +622,12 @@ exit 1
             repo, result([], confidence=0.0, fixable=False, adr=ADR),
             autonomy='propose')
         text = output.read_text() if output.is_file() else ''
+        proposal = outputs(output).get('proposal', '')
         check('a finding that needs a decision travels on as a proposal',
               done.returncode != 0
               and 'proposed, not patched' in reason(failure)
-              and 'proposal<<AGENTSMARKET_EOF' in text
-              and ADR['problem'] in text, reason(failure))
+              and 'proposal' in outputs(output)
+              and ADR['problem'] in proposal, reason(failure))
 
     @case('a proposed path still proposes when the model says not real')
     def _(tmp: Path) -> None:
@@ -626,11 +652,12 @@ exit 1
                 test_path='tests/test_discount.py', test_content=NEW_TEST,
                 adr=ADR),
             autonomy='propose')
-        text = output.read_text() if output.is_file() else ''
+        proposal = outputs(output).get('proposal', '')
         check('a proposed path never patches, whatever the model wrote',
               done.returncode != 0
               and 'proposed, not patched' in reason(failure)
-              and 'proposal<<AGENTSMARKET_EOF' in text, reason(failure))
+              and 'proposal' in outputs(output)
+              and ADR['problem'] in proposal, reason(failure))
 
     @case('a proposed path without a proposal says so')
     def _(tmp: Path) -> None:
@@ -675,6 +702,40 @@ exit 1
         check('the receipt names the rung and the path rule that chose it',
               data['autonomy'] == {'rung': 'manual', 'rule': '**/payments*',
                                    'paths_sha': 'a' * 64}, json.dumps(data['autonomy']))
+
+    @case('a new test path cannot escape the repository or enter a denied directory')
+    def _(tmp: Path) -> None:
+        for test_path in ('tests/../../escape.py', '.github/tests/test_escape.py'):
+            repo = tmp / test_path.replace('/', '_')
+            repo.mkdir()
+            sub_repo = make_repo(repo)
+            done, failure, _, _ = run_gate(
+                sub_repo,
+                result([{'file': 'calc.py', 'old_snippet': 'return price',
+                         'new_snippet': 'return price * 0.9'}],
+                       test_path=test_path, test_content=NEW_TEST),
+            )
+            check(f'refuses a new test path {test_path!r}',
+                  done.returncode != 0 and 'escapes the repository' in reason(failure),
+                  reason(failure))
+            check(f'  and writes no test file for {test_path!r}',
+                  not (sub_repo / test_path).exists()
+                  and not (repo / 'escape.py').exists())
+        repo = make_repo(tmp / 'symlink')
+        outside = tmp / 'outside'
+        outside.mkdir()
+        (repo / 'tests' / 'link').symlink_to(outside, target_is_directory=True)
+        done, failure, _, _ = run_gate(
+            repo,
+            result([{'file': 'calc.py', 'old_snippet': 'return price',
+                     'new_snippet': 'return price * 0.9'}],
+                   test_path='tests/link/test_escape.py', test_content=NEW_TEST),
+        )
+        check('refuses a new test path through a symlink out of the repository',
+              done.returncode != 0 and 'escapes the repository' in reason(failure),
+              reason(failure))
+        check('  and writes no test file through the symlink',
+              not (outside / 'test_escape.py').exists())
 
     @case('the test gets its own tmp and no artifact paths')
     def _(tmp: Path) -> None:

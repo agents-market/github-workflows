@@ -38,6 +38,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -154,9 +155,12 @@ def run_command(command: str, *, cwd: Path, env: dict, timeout: int = 1800):
     """Run a shell command in its own process group, and leave no stragglers.
 
     The test is model-written code under the same user as the gate. A child
-    it spawns into the background must not outlive the run and write into a
-    file the gate publishes, so the whole group is killed when the command
-    ends or times out.
+    it spawns into the background normally stays in this process group and
+    is killed when the command ends or times out. That is best-effort
+    cleanup, not a security boundary: same-UID code can still read
+    RUNNER_TEMP, and a child that calls setsid() leaves the process group.
+    What contains a test is that this job holds no token and no provider
+    key, and that publish re-checks what it is handed.
     """
     proc = subprocess.Popen(
         command, shell=True, text=True, stdout=subprocess.PIPE,
@@ -180,8 +184,11 @@ def run_command(command: str, *, cwd: Path, env: dict, timeout: int = 1800):
 
 
 def emit(name, value):
+    delimiter = f'AGENTSMARKET_{secrets.token_hex(16)}'
+    while delimiter in str(value):
+        delimiter = f'AGENTSMARKET_{secrets.token_hex(16)}'
     with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-        f.write(f'{name}<<AGENTSMARKET_EOF\n{value}\nAGENTSMARKET_EOF\n')
+        f.write(f'{name}<<{delimiter}\n{value}\n{delimiter}\n')
 
 
 def is_test(rel: str) -> bool:
@@ -405,7 +412,11 @@ def main() -> int:
     if test_rel and test_body and not (ROOT / test_rel).exists():
         if not is_test(test_rel):
             fail(f'the new test {test_rel} is outside the test glob and would never run')
-        path = ROOT / test_rel
+        test_target = (ROOT / test_rel).resolve()
+        if ('..' in Path(test_rel).parts or denied(test_rel)
+                or ROOT not in test_target.parents):
+            fail(f'the new test path escapes the repository: {test_rel}')
+        path = test_target
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(test_body if test_body.endswith('\n') else test_body + '\n')
         CREATED.append(test_rel)
