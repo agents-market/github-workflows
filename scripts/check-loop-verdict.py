@@ -168,6 +168,7 @@ def main() -> int:
             'finding_counts': {'critical': 0, 'high': 0, 'medium': 0, 'low': 0},
             'ref': REF,
             'attempt': ATTEMPT,
+            'truncated': False,
         }
         body.update(overrides)
         return body
@@ -195,6 +196,22 @@ def main() -> int:
     check('  the reviewed commit is carried through', written.get('ref') == REF,
           written.get('ref', ''))
     check('  every pipeline is listed', len(json.loads(written.get('pipelines') or '[]')) == 2,
+          written.get('pipelines', ''))
+    check('  a review of the whole diff is not truncated', written.get('truncated') == 'false',
+          written.get('truncated', ''))
+
+    # A diff sliced at 48 KB did not get a full review. Either pipeline
+    # seeing a truncated diff marks the merged review truncated, and the
+    # verdict workflow exposes it so the loop's second gate can fail closed.
+    code, out, written = verdicts(**{
+        f'verdict-{audit}': verdict(audit, truncated=True),
+        f'verdict-{style}': verdict(style),
+    })
+    check('a pipeline that saw a truncated diff marks the review truncated',
+          code == 0 and written.get('truncated') == 'true',
+          f'{code} {written.get("truncated", "")} {out}')
+    check('  and the pipeline entry carries it',
+          json.loads(written.get('pipelines') or '[]')[0].get('truncated') is True,
           written.get('pipelines', ''))
 
     # A finding below the action's own threshold is still a finding: the
@@ -361,6 +378,22 @@ def main() -> int:
               json.dumps(body.get('finding_counts')))
         check('  the verdict names the attempt it belongs to',
               str(body.get('attempt')) == ATTEMPT, str(body.get('attempt')))
+        check('  and says the diff was not truncated',
+              body.get('truncated') is False, str(body.get('truncated')))
+
+    code, out, body = write_verdict({
+        'SLUG': slug,
+        'STATUS': 'passed',
+        'MAX_SEVERITY': '',
+        'FAILED_COUNT': '0',
+        'COUNTS': json.dumps({}),
+        'REF': REF,
+        'ATTEMPT': ATTEMPT,
+        'TRUNCATED': 'true',
+    })
+    check('a truncated diff is recorded in the verdict',
+          code == 0 and body is not None and body.get('truncated') is True,
+          out + json.dumps(body or {}))
 
     code, out, _body = write_verdict({
         'SLUG': '../escape',
@@ -468,7 +501,7 @@ def main() -> int:
     declared = set((spec.get(True) or {}).get('workflow_call', {}).get('outputs') or {})
     check('the reusable workflow declares the verdict outputs',
           {'review_status', 'review_finding_counts', 'review_max_severity',
-           'review_ref', 'review_pipelines'} <= declared,
+           'review_ref', 'review_pipelines', 'review_truncated'} <= declared,
           ', '.join(sorted(declared)))
 
     if AI_ISSUE_FIX.is_file():
@@ -558,6 +591,20 @@ def main() -> int:
     check('a repository that turns the review off is obeyed',
           written.get('status') == 'advisory', written.get('status', ''))
 
+    # A review that only saw the first 48 KB of the diff did not review the
+    # patch: fail closed even when it found nothing to block on.
+    code, out, written = policy({
+        'REVIEW_STATUS': 'passed',
+        'REVIEW_COUNTS': json.dumps({}),
+        'REVIEW_BLOCK_ON': json.dumps([]),
+        'REVIEW_TRUNCATED': 'true',
+    })
+    check('a truncated review blocks the patch even with nothing to block on',
+          written.get('status') == 'blocked' and written.get('blocked') == 'true',
+          f'{written.get("status", "")} {written.get("blocked", "")}')
+    check('  and the verdict says it was truncated',
+          written.get('truncated') == 'true', written.get('truncated', ''))
+
     # A policy nobody can read is not a policy. Treating it as "nothing
     # blocks" would open exactly the pull requests the repository said to
     # stop.
@@ -598,6 +645,31 @@ def main() -> int:
           str(data['review'].get('ref')))
     check('  the receipt says the verdict', data['review']['status'] == 'advisory',
           str(data['review'].get('status')))
+    check('  the receipt says the diff was not truncated',
+          data['review'].get('diff_truncated') is False,
+          str(data['review'].get('diff_truncated')))
+
+    with tempfile.TemporaryDirectory() as directory:
+        receipt = Path(directory) / 'loop-receipt.json'
+        receipt.write_text(json.dumps({
+            'schema': 1,
+            'gate': {'result': 'pass'},
+        }))
+        code, out, written = policy({
+            'REVIEW_STATUS': 'passed',
+            'REVIEW_COUNTS': json.dumps({}),
+            'REVIEW_MAX_SEVERITY': '',
+            'REVIEW_REF': REF,
+            'REVIEW_BLOCK_ON': json.dumps(['critical']),
+            'REVIEW_ADVISORY_ON': json.dumps(['low']),
+            'REVIEW_TRUNCATED': 'true',
+            'RECEIPT_FILE': str(receipt),
+        })
+        data = json.loads(receipt.read_text())
+    check('  a truncated review is recorded in the receipt',
+          data['review'].get('diff_truncated') is True
+          and data['review']['status'] == 'blocked',
+          json.dumps(data.get('review', {})))
 
     print(f'\n{checks} checks, {failures} failures')
     return 1 if failures else 0

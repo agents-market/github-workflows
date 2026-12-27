@@ -24,6 +24,7 @@ and called with the arguments they would get.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -80,8 +81,12 @@ def publish_fixture(tmp: Path, policy_doc: str, review: dict,
     (repo / 'a.ts').write_text('const a = 1;\n')
     verified = tmp / 'verified'
     verified.mkdir()
-    (verified / 'loop-receipt.json').write_text(json.dumps(
-        {'schema': 1, 'gate': {'result': 'pass'}}))
+    payload = diff.encode()
+    (verified / 'loop-receipt.json').write_text(json.dumps({
+        'schema': 1, 'gate': {'result': 'pass'},
+        'patch': {'files': ['a.ts'], 'sha256': hashlib.sha256(payload).hexdigest(),
+                  'bytes': len(payload)},
+    }))
     (verified / 'gate.json').write_text(json.dumps({'ref': 'latest', 'sha': 'e' * 40}))
     (verified / 'result.json').write_text(json.dumps({
         'title': 'fix: a title', 'body': 'Closes #7\n',
@@ -627,12 +632,12 @@ paths:
         done = subprocess.run([sys.executable, str(FIX), 'patch'], env=env,
                               capture_output=True, text=True, cwd=tmp)
         written = output.read_text() if output.is_file() else ''
+        parsed = loop_fix.read_step_outputs(output)
         check('a finding whose file is not there is a refusal the issue can read',
               done.returncode == 0
-              and 'pr_ready=false' in written
-              and ('reason<<AGENTSMARKET_EOF\n'
-                   'the finding points at a file that is not in the checkout: '
-                   'src/gone.ts\nAGENTSMARKET_EOF') in written,
+              and parsed.get('pr_ready') == 'false'
+              and parsed.get('reason') ==
+              'the finding points at a file that is not in the checkout: src/gone.ts',
               done.stdout + done.stderr + written)
 
     @case('the inputs carry the mode the policy chose')
@@ -989,12 +994,12 @@ paths:
         finally:
             os.environ.pop('GITHUB_OUTPUT', None)
         text = output.read_text()
+        parsed = loop_fix.read_step_outputs(output)
         check('the pull request text survives the round trip',
-              'title<<AGENTSMARKET_EOF\nfix: a title\nAGENTSMARKET_EOF\n' in text
-              and 'branch<<AGENTSMARKET_EOF\nagentsmarket/fix-abcdef012345\nAGENTSMARKET_EOF\n'
-              in text
-              and 'body<<AGENTSMARKET_EOF\nCloses #7\n\n## The fix\n\nAGENTSMARKET_EOF\n'
-              in text, text)
+              parsed.get('title') == 'fix: a title'
+              and parsed.get('branch') == 'agentsmarket/fix-abcdef012345'
+              and parsed.get('body') == 'Closes #7\n\n## The fix\n',
+              text)
 
     # ----------------------------------------------------------- explain
 
@@ -2019,7 +2024,13 @@ paths:
               all(problems.values()), str(problems))
         allowed = loop_fix.publish_paths_problem(
             {'branch': 'agentsmarket/fix-abc', 'files': ['src/a.ts']},
-            'src/a.ts\n', '')
+            'src/a.ts\n',
+            'diff --git a/src/a.ts b/src/a.ts\n'
+            '--- a/src/a.ts\n'
+            '+++ b/src/a.ts\n'
+            '@@ -1 +1 @@\n'
+            '-const a = 1;\n'
+            '+const a = 2;\n')
         check('  an ordinary source change is allowed', allowed == '', allowed)
 
     @case('a rename out of a protected path is refused')
@@ -2077,13 +2088,14 @@ with open(os.environ["GITHUB_OUTPUT"], "a") as f:
         done = subprocess.run([sys.executable, str(FIX), 'verify'], env=env,
                               capture_output=True, text=True, cwd=tmp)
         written = real_out.read_text()
+        parsed = loop_fix.read_step_outputs(real_out)
         private = list(tmp.glob('loop-gate-*/out/env.json'))
         see = json.loads(private[0].read_text()) if private else {}
         check('the verify job isolates the gate outputs and forwards a proposal',
               done.returncode == 0
-              and 'proposal<<AGENTSMARKET_EOF\n{"adr": {"problem": "p"}}\nAGENTSMARKET_EOF'
-              in written
-              and 'branch=agentsmarket/fix-abc' in written
+              and json.loads(parsed.get('proposal') or '{}') ==
+              {'adr': {'problem': 'p'}}
+              and parsed.get('branch') == 'agentsmarket/fix-abc'
               and (verified / 'result.json').is_file()
               and see.get('output') != str(real_out)
               and str(see.get('output', '')).startswith(str(tmp / 'loop-gate-')),
@@ -2118,6 +2130,241 @@ with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               done.returncode == 0
               and 'api -X DELETE repos/o/r/git/refs/heads/agentsmarket/fix-abcdef123456' in called,
               done.stdout + done.stderr + called)
+
+    @case('workspace manifests and build configs cannot be published')
+    def _(tmp: Path) -> None:
+        denied = [rel for rel in (
+            'packages/core/package.json', 'packages/adapters/http/package.json',
+            'packages/core/package-lock.json', 'knip.json', 'vitest.config.ts',
+            'tsconfig.json', 'packages/core/tsconfig.build.json',
+            'pnpm-lock.yaml', '.npmrc',
+        ) if loop_fix.publish_path_allowed(rel)]
+        allowed = loop_fix.publish_path_allowed('packages/core/src/a.ts')
+        check('workspace manifests and build configs cannot be published',
+              not denied and allowed, f'allowed: {denied}; src allowed: {allowed}')
+
+    @case('a symlink or quoted rename in the verified diff is refused')
+    def _(tmp: Path) -> None:
+        symlink = ('diff --git a/link b/link\n'
+                   'new file mode 120000\n'
+                   '--- /dev/null\n'
+                   '+++ b/link\n'
+                   '@@ -0,0 +1 @@\n'
+                   '+target\n')
+        problem = loop_fix.publish_paths_problem(
+            {'branch': 'agentsmarket/fix-abc', 'files': ['link']},
+            'link\n', symlink)
+        check('a symlink in the verified diff is refused',
+              'symlink' in problem, problem)
+        modified_link = ('diff --git a/linkmod b/linkmod\n'
+                         'index 12a8d8a..3b7781e 120000\n'
+                         '--- a/linkmod\n'
+                         '+++ b/linkmod\n'
+                         '@@ -1 +1 @@\n'
+                         '-target1\n'
+                         '+target2\n')
+        problem = loop_fix.publish_paths_problem(
+            {'branch': 'agentsmarket/fix-abc', 'files': ['linkmod']},
+            'linkmod\n', modified_link)
+        check('a modified symlink in the verified diff is refused',
+              'symlink' in problem, problem)
+        quoted = ('diff --git "a/src/x.ts" "b/src/y.ts"\n'
+                  'similarity index 100%\n'
+                  'rename from "src/x.ts"\n'
+                  'rename to "src/y.ts"\n')
+        problem = loop_fix.publish_paths_problem(
+            {'branch': 'agentsmarket/fix-abc', 'files': ['src/y.ts']},
+            'src/y.ts\n', quoted)
+        check('a C-quoted rename in the verified diff is refused',
+              'quotes a rename' in problem, problem)
+
+    @case('the patch file lists must agree with the diff')
+    def _(tmp: Path) -> None:
+        diff = ('diff --git a/src/a.ts b/src/a.ts\n'
+                '--- a/src/a.ts\n'
+                '+++ b/src/a.ts\n'
+                '@@ -1 +1 @@\n'
+                '-const a = 1;\n'
+                '+const a = 2;\n')
+        problem = loop_fix.publish_paths_problem(
+            {'branch': 'agentsmarket/fix-abc', 'files': ['src/b.ts']},
+            'src/a.ts\n', diff)
+        check('the patch file lists must agree with the diff',
+              'disagree' in problem, problem)
+
+    @case('a finding id with traversal or a newline is refused')
+    def _(tmp: Path) -> None:
+        refused = []
+        for value in ('../evil', 'a..b', 'abc\ndef', '.hidden', ''):
+            body = ('<!-- agentsmarket-finding -->\n~~~~json\n' +
+                    json.dumps({'id': value, 'path': 'src/a.ts',
+                                'severity': 'must_fix', 'title': 't'}) +
+                    '\n~~~~\n')
+            try:
+                found, _ = loop_fix.read_finding(body, ['agentsmarket-audit:x'])
+                if found is None:
+                    refused.append(value)
+            except ValueError:
+                refused.append(value)
+        check('a finding id with traversal or a newline is refused',
+              len(refused) == 5, str(refused))
+
+    @case('report refuses to delete a branch outside the loop prefix')
+    def _(tmp: Path) -> None:
+        bin_dir = tmp / 'bin'
+        bin_dir.mkdir()
+        log = tmp / 'gh.log'
+        (bin_dir / 'gh').write_text(
+            '#!/usr/bin/env python3\n'
+            'import os, sys\n'
+            'with open(os.environ["GH_LOG"], "a") as f:\n'
+            '    f.write(" ".join(sys.argv[1:]) + "\\n")\n'
+            'if sys.argv[1:3] == ["pr", "list"]:\n'
+            '    print("")\n')
+        (bin_dir / 'gh').chmod(0o755)
+        env = {name: value for name, value in os.environ.items()
+               if name != 'GITHUB_OUTPUT'}
+        env.update({
+            'PATH': f'{bin_dir}:{os.environ["PATH"]}',
+            'GH_LOG': str(log),
+            'REPO': 'o/r',
+            'ISSUE': '7',
+            'BRANCH': '../../other',
+        })
+        done = subprocess.run([sys.executable, str(FIX), 'report'], env=env,
+                              capture_output=True, text=True)
+        called = log.read_text() if log.is_file() else ''
+        check('report refuses to delete a branch outside the loop prefix',
+              done.returncode == 0 and 'api -X DELETE' not in called
+              and 'issue comment 7' in called,
+              done.stdout + done.stderr + called)
+
+    @case('ceiling counts every open PR and matches an issue number exactly')
+    def _(tmp: Path) -> None:
+        bin_dir = tmp / 'bin'
+        bin_dir.mkdir()
+        log = tmp / 'gh.log'
+        rows = [
+            {'number': 1, 'body': None},
+            {'number': 2, 'body': 'Closes #120\n'},
+            {'number': 3, 'body': 'Closes #12\n'},
+            {'number': 4, 'body': '<!-- agentsmarket-fix-issue:12 -->'},
+        ]
+        (bin_dir / 'gh').write_text(
+            '#!/usr/bin/env python3\n'
+            'import json, os, sys\n'
+            'with open(os.environ["GH_LOG"], "a") as f:\n'
+            '    f.write(" ".join(sys.argv[1:]) + "\\n")\n'
+            'if sys.argv[1:3] == ["pr", "list"]:\n'
+            f'    print(json.dumps({rows!r}))\n')
+        (bin_dir / 'gh').chmod(0o755)
+        saved_path = os.environ.get('PATH', '')
+        saved_log = os.environ.get('GH_LOG')
+        os.environ['PATH'] = f'{bin_dir}:{saved_path}'
+        os.environ['GH_LOG'] = str(log)
+        try:
+            open_count = loop_fix.open_fix_prs('o/r')
+            duplicate = loop_fix.duplicate_fix_prs('o/r', '12')
+            missing = loop_fix.duplicate_fix_prs('o/r', '99')
+        finally:
+            os.environ['PATH'] = saved_path
+            if saved_log is None:
+                os.environ.pop('GH_LOG', None)
+            else:
+                os.environ['GH_LOG'] = saved_log
+        called = log.read_text() if log.is_file() else ''
+        check('ceiling counts every open PR and matches an issue number exactly',
+              open_count == 1 and duplicate == 1 and missing == 0
+              and '--limit 100' in called,
+              f'{open_count} {duplicate} {missing} {called}')
+
+    @case('a plain step output cannot smuggle a newline')
+    def _(tmp: Path) -> None:
+        output = tmp / 'out'
+        output.write_text('')
+        saved = os.environ.get('GITHUB_OUTPUT')
+        os.environ['GITHUB_OUTPUT'] = str(output)
+        refused = False
+        try:
+            try:
+                loop_fix.emit_plain('reason', 'ok\nevil=1')
+            except ValueError:
+                refused = True
+            loop_fix.emit('body', 'line one\nAGENTSMARKET_EOF\nline two')
+        finally:
+            if saved is None:
+                os.environ.pop('GITHUB_OUTPUT', None)
+            else:
+                os.environ['GITHUB_OUTPUT'] = saved
+        parsed = loop_fix.read_step_outputs(output)
+        check('a plain step output cannot smuggle a newline',
+              refused and parsed.get('body') == 'line one\nAGENTSMARKET_EOF\nline two',
+              output.read_text() + str(parsed))
+
+    @case('an invalid CLI version is refused before npm runs')
+    def _(tmp: Path) -> None:
+        saved_pm = loop_fix.package_manager
+        saved_version = os.environ.get('AGENTSMARKET_CLI_VERSION')
+        loop_fix.package_manager = lambda: 0
+        os.environ['AGENTSMARKET_CLI_VERSION'] = 'latest'
+        try:
+            code = loop_fix.setup()
+        finally:
+            loop_fix.package_manager = saved_pm
+            if saved_version is None:
+                os.environ.pop('AGENTSMARKET_CLI_VERSION', None)
+            else:
+                os.environ['AGENTSMARKET_CLI_VERSION'] = saved_version
+        check('an invalid CLI version is refused before npm runs',
+              code == 1, str(code))
+
+    @case('the publish job refuses a fix.diff that disagrees with the receipt')
+    def _(tmp: Path) -> None:
+        diff = ('diff --git a/a.ts b/a.ts\n'
+                '--- a/a.ts\n'
+                '+++ b/a.ts\n'
+                '@@ -1 +1 @@\n'
+                '-const a = 1;\n'
+                '+const a = 2;\n')
+        tampered = diff.replace('const a = 2;', 'const a = 3;')
+        clean = dict(REVIEW_PASSED, review_finding_counts='{}',
+                     review_max_severity='')
+        env, repo, _ = publish_fixture(
+            tmp, 'review:\n  block_on: [must_fix]\n', clean, diff=diff)
+        (Path(env['VERIFIED_DIR']) / 'fix.diff').write_text(tampered)
+        done = subprocess.run([sys.executable, str(FIX), 'publish'], env=env,
+                              capture_output=True, text=True, cwd=repo)
+        out = done.stdout + done.stderr
+        check('the publish job refuses a fix.diff that disagrees with the receipt',
+              done.returncode != 0
+              and 'fix.diff does not match the diff recorded in result.json' in out
+              and not (repo / '.git').exists(), out)
+
+    @case('a truncated review blocks the patch and says why')
+    def _(tmp: Path) -> None:
+        diff = ('diff --git a/a.ts b/a.ts\n'
+                '--- a/a.ts\n'
+                '+++ b/a.ts\n'
+                '@@ -1 +1 @@\n'
+                '-const a = 1;\n'
+                '+const a = 2;\n')
+        truncated = dict(REVIEW_PASSED, review_finding_counts='{}',
+                         review_max_severity='', review_truncated='true')
+        env, repo, log = publish_fixture(
+            tmp, 'review:\n  block_on: [must_fix]\n', truncated, diff=diff)
+        done = subprocess.run([sys.executable, str(FIX), 'publish'], env=env,
+                              capture_output=True, text=True, cwd=repo)
+        out = done.stdout + done.stderr
+        called = log.read_text() if log.is_file() else ''
+        receipt = json.loads(
+            (Path(env['VERIFIED_DIR']) / 'loop-receipt.json').read_text())
+        check('a truncated review blocks the patch and says why',
+              done.returncode != 0 and 'the review blocked' in out
+              and 'truncated at 48 KB' in called
+              and not (repo / '.git').exists()
+              and receipt.get('review', {}).get('diff_truncated') is True
+              and receipt.get('review', {}).get('status') == 'blocked',
+              out + called + json.dumps(receipt)[:300])
 
     for name, fn in cases:
         with tempfile.TemporaryDirectory() as directory:

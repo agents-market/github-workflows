@@ -238,7 +238,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {issues: write, pull-requests: read, contents: write}
     steps:
-      - uses: actions/checkout@v4
       - name: Fetch the script
         run: curl -fsSL "https://raw.githubusercontent.com/agents-market/github-workflows/${LOOP_GATE_REF}/scripts/loop-fix.py" -o "$RUNNER_TEMP/loop-fix.py" && python3 -m py_compile "$RUNNER_TEMP/loop-fix.py"
       - name: Tell the issue

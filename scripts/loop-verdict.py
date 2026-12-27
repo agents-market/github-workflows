@@ -32,6 +32,7 @@ The interface is the environment, like the gate's:
   REVIEW_COUNTS       JSON object of severity → count
   REVIEW_MAX_SEVERITY the worst severity the review found
   REVIEW_STATUS       passed | failed | missing
+  REVIEW_TRUNCATED    true → the diff was sliced at 48 KB and the review saw part of it
   REVIEW_REF          the commit the review ran against
   REVIEW_PIPELINES    JSON list, one entry per pipeline
   REVIEW_BLOCK_ON     JSON list of severities that block the patch
@@ -127,13 +128,18 @@ def main() -> int:
 
     worst = max((RANK[s] for s, n in counted.items() if n and s in RANK), default=0)
     review_status = (os.environ.get('REVIEW_STATUS') or 'missing').strip()
+    truncated = (os.environ.get('REVIEW_TRUNCATED') or '').strip().lower() == 'true'
 
     # Only two statuses mean the review finished: the review passed, or the
     # review failed its own threshold. Anything else — including the empty
     # string a caller gets when the review never ran — is not a review, and
-    # a review that did not happen is not a clean review.
+    # a review that did not happen is not a clean review. A review that saw
+    # only the first 48 KB of the diff did not finish the review either:
+    # fail closed rather than let the unseen half ship.
     if review_status not in ('passed', 'failed'):
         status = 'missing'
+    elif truncated:
+        status = 'blocked'
     elif block is not None and worst >= block:
         status = 'blocked'
     elif advisory is not None and worst >= advisory:
@@ -160,6 +166,7 @@ def main() -> int:
             'ref': os.environ.get('REVIEW_REF') or None,
             'block_on': block_on,
             'advisory_on': advisory_on,
+            'diff_truncated': truncated,
             'pipelines': json_env('REVIEW_PIPELINES', []),
         }
         Path(receipt_path).write_text(json.dumps(receipt, indent=2) + '\n')
@@ -167,6 +174,7 @@ def main() -> int:
 
     emit('blocked', 'true' if status == 'blocked' else '')
     emit('advisory', 'true' if status == 'advisory' else '')
+    emit('truncated', 'true' if truncated else '')
     emit('status', status)
     emit('finding_counts', json.dumps(counted, sort_keys=True))
     emit('patched', 'true' if patched else '')

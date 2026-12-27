@@ -37,11 +37,13 @@ than carry a copy.
 """
 from __future__ import annotations
 
+import base64
 import fnmatch
 import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -199,12 +201,22 @@ def emit(name: str, value: str) -> None:
     path = os.environ.get('GITHUB_OUTPUT')
     if not path:
         return
+    delimiter = f'AGENTSMARKET_{secrets.token_hex(16)}'
+    while delimiter in value:
+        delimiter = f'AGENTSMARKET_{secrets.token_hex(16)}'
     with open(path, 'a') as f:
-        f.write(f'{name}<<AGENTSMARKET_EOF\n{value}\nAGENTSMARKET_EOF\n')
+        f.write(f'{name}<<{delimiter}\n{value}\n{delimiter}\n')
 
 
 def emit_plain(name: str, value: str) -> None:
-    """Write one step output as a single line, the way `echo` did."""
+    """Write one step output as a single line, the way `echo` did.
+
+    A newline in a plain `name=value` line starts another output; the
+    values written this way are validated, and a value that reaches here
+    with a newline is refused rather than allowed to inject a step output.
+    """
+    if '\n' in value or '\r' in value:
+        raise ValueError(f'the step output {name} must be a single line')
     path = os.environ.get('GITHUB_OUTPUT')
     if not path:
         return
@@ -602,6 +614,13 @@ def read_finding(body: str, labels: list[str]) -> tuple[dict | None, str]:
     for key in ('id', 'path', 'severity', 'title'):
         if not finding.get(key):
             return None, f'the finding block has no {key}'
+    finding_id = str(finding['id'])
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', finding_id) \
+            or '..' in finding_id:
+        # The id is part of the branch name and the `gh api` URL that deletes
+        # it. A body writer that emits anything else is broken, not a finding
+        # to skip: fail the run the way invalid JSON does.
+        raise ValueError(f'the finding id is not a plain name: {finding_id!r}')
     return finding, audit[0]
 
 
@@ -720,26 +739,36 @@ def finding() -> int:
 # ---------------------------------------------------------------- ceiling
 
 
+def open_prs(repo: str) -> list[dict]:
+    """The open pull requests, with the body the two counters read."""
+    out = subprocess.check_output([
+        'gh', 'pr', 'list', '--repo', repo, '--state', 'open',
+        '--limit', '100', '--json', 'number,body',
+    ], text=True)
+    try:
+        rows = json.loads(out or '[]')
+    except ValueError:
+        return []
+    return [row for row in rows if isinstance(row, dict)]
+
+
 def open_fix_prs(repo: str) -> int:
     """How many open pull requests this workflow opened.
 
     A fix pull request is one this workflow opened, and its body says so:
     `gh label create` needs a permission the loop does not have.
     """
-    out = subprocess.check_output([
-        'gh', 'pr', 'list', '--repo', repo, '--state', 'open', '--json', 'number,body',
-        '--jq', '[.[] | select(.body | contains("<!-- agentsmarket-fix-issue:"))] | length',
-    ], text=True).strip()
-    return int(out or 0)
+    return sum(1 for row in open_prs(repo)
+               if '<!-- agentsmarket-fix-issue:' in str(row.get('body') or ''))
 
 
 def duplicate_fix_prs(repo: str, issue: str) -> int:
     """How many open pull requests already close this issue."""
-    out = subprocess.check_output([
-        'gh', 'pr', 'list', '--repo', repo, '--state', 'open', '--json', 'number,body',
-        '--jq', f'[.[] | select(.body | contains("Closes #{issue}"))] | length',
-    ], text=True).strip()
-    return int(out or 0)
+    if not re.fullmatch(r'\d+', str(issue)):
+        return 0
+    closing = re.compile(rf'Closes #{issue}(?![0-9])')
+    return sum(1 for row in open_prs(repo)
+               if closing.search(str(row.get('body') or '')))
 
 
 def ceiling_state(open_prs: int, max_open_prs: int, duplicate: int,
@@ -1485,10 +1514,17 @@ def package_manager(root: Path | None = None) -> int:
     return 0
 
 
+CLI_VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?')
+
+
 def setup() -> int:
     """The runner's own tools: the package manager and the CLI."""
     package_manager()
     version = os.environ.get('AGENTSMARKET_CLI_VERSION', '')
+    if not CLI_VERSION.fullmatch(version):
+        error('AGENTSMARKET_CLI_VERSION must be a pinned semver release, '
+              f'got {version!r}')
+        return 1
     subprocess.run(['npm', 'install', '-g', f'@agentsmarket/cli@{version}'], check=True)
     identity()
     return 0
@@ -1549,21 +1585,30 @@ def push() -> int:
     git('config', 'user.name', 'github-actions[bot]')
     git('config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com')
     git('checkout', '-B', branch)
-    git('add', '--pathspec-from-file', str(CHANGED_FILE))
+    changed = [line.strip() for line in
+               CHANGED_FILE.read_text().splitlines() if line.strip()]
+    pathspec = (Path(os.environ.get('RUNNER_TEMP') or '/tmp')
+                / f'loop-add-{secrets.token_hex(8)}.nul')
+    pathspec.write_bytes(b'\0'.join(path.encode() for path in changed) + b'\0')
+    try:
+        git('add', '--pathspec-from-file', str(pathspec), '--pathspec-file-nul')
+    finally:
+        pathspec.unlink(missing_ok=True)
     title = json.loads(RESULT_FILE.read_text())['title']
     git('commit', '-q', '-m', title)
     # The branch is ours — named after the finding — so a re-run replaces it.
     # The fetch gives the lease the remote state to compare against; without
     # it the lease is satisfied by a branch that moved.
     #
-    # The token is set here, after the tests, because the test is code the
-    # model wrote and .git/config is readable from it.
+    # The token is passed as a transient extra header on the two commands that
+    # need it, after the tests, so it is never written into .git/config where
+    # model-written code could read it.
     token = os.environ['GH_TOKEN']
-    git('remote', 'set-url', 'origin',
-        f'https://x-access-token:{token}@github.com/{repo}.git')
-    git('fetch', '-q', 'origin', f'+refs/heads/{branch}:refs/remotes/origin/{branch}',
+    basic = base64.b64encode(f'x-access-token:{token}'.encode()).decode()
+    auth = ['-c', f'http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}']
+    git(*auth, 'fetch', '-q', 'origin', f'+refs/heads/{branch}:refs/remotes/origin/{branch}',
         check=False)
-    git('push', '--force-with-lease', 'origin', f'HEAD:{branch}')
+    git(*auth, 'push', '--force-with-lease', 'origin', f'HEAD:{branch}')
     return 0
 
 
@@ -1582,9 +1627,16 @@ def verify() -> int:
     needs, and they are written into the verified directory for it to
     download.
 
-    The gate runs in a private directory of its own, not the shared /tmp:
-    the test is code the model wrote, and it runs under the same user as
-    the gate. Its output step file is a file this job gives it, so the real
+    The gate runs in a private directory of its own, not the shared /tmp,
+    and the test gets a TMPDIR of its own with no token or provider key in
+    its environment. The test still runs under the same UID as the gate, so
+    those directories are not an OS sandbox: same-UID code can read
+    RUNNER_TEMP and a setsid() child can leave the process group. The
+    boundary that matters is the job itself holding no token and no key,
+    and publish re-checking the artifact against the receipt before it
+    pushes.
+
+    Its output step file is a file this job gives it, so the real
     `GITHUB_OUTPUT` never reaches the gate or the test.
 
     A refusal is not an exception: the reason is the step output, and the
@@ -1729,6 +1781,7 @@ def review_verdict(verified: Path) -> tuple[str, dict]:
         'REVIEW_MAX_SEVERITY': text_of(review.get('review_max_severity')),
         'REVIEW_REF': text_of(review.get('review_ref')),
         'REVIEW_PIPELINES': text_of(review.get('review_pipelines')),
+        'REVIEW_TRUNCATED': text_of(review.get('review_truncated')),
         'REVIEW_BLOCK_ON': values['review_block_on'],
         'REVIEW_ADVISORY_ON': values['review_advisory_on'],
         'REVIEW_ON_DIFF': values['review_on_diff'],
@@ -1762,11 +1815,14 @@ def found_text(counts: dict) -> str:
                      if number) or 'no findings'
 
 
-def verdict_text(status: str, counts: dict) -> str:
+def verdict_text(status: str, counts: dict, truncated: bool = False) -> str:
     """What the issue is told when the review stops the patch."""
     if status == 'missing':
         head = ('The patch passed its tests, but the review produced no verdict, '
                 'and a review that did not run is not a clean review.')
+    elif truncated:
+        head = ('The patch passed its tests, but the diff was truncated at 48 KB, '
+                'so the review only saw part of it and cannot clear the patch.')
     else:
         head = (f'The patch passed its tests, but the review found {found_text(counts)} '
                 'at a severity `review.block_on` says must not ship '
@@ -1880,7 +1936,18 @@ def proposal_text(reason: str, url: str) -> str:
 
 
 PUBLISH_DENIED_PREFIXES = ('.git/', '.github/', '.agentsmarket/', 'scripts/')
-PUBLISH_DENIED_PATHS = ('package.json', 'package-lock.json')
+# Build, test and package configuration decides what code runs: a loop patch
+# may edit source and tests, not the build. The names match at any depth, so
+# workspace manifests (`packages/*/package.json`) are covered too.
+PUBLISH_DENIED_NAMES = frozenset({
+    'package.json', 'package-lock.json', 'npm-shrinkwrap.json',
+    'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'yarn.lock', 'bun.lockb',
+    'knip.json', '.npmrc',
+})
+PUBLISH_DENIED_NAME_GLOBS = (
+    'tsconfig*.json', 'vitest.config.*', 'jest.config.*', 'vite.config.*',
+    'babel.config.*', 'rollup.config.*', 'eslint.config.*', 'knip.config.*',
+)
 BRANCH_NAME = re.compile(r'^agentsmarket/fix-[A-Za-z0-9][A-Za-z0-9._-]*$')
 
 
@@ -1888,7 +1955,9 @@ def clean_publish_path(value) -> str:
     rel = str(value or '').replace('\\', '/').strip()
     while rel.startswith('./'):
         rel = rel[2:]
-    if not rel or rel.startswith('/') or '..' in Path(rel).parts:
+    if (not rel or rel.startswith('/') or rel.startswith(':')
+            or '..' in Path(rel).parts
+            or any(ch in rel for ch in ('\n', '\r', '\0'))):
         return ''
     return rel
 
@@ -1900,7 +1969,12 @@ def publish_path_allowed(value) -> bool:
     if any(rel == prefix.rstrip('/') or rel.startswith(prefix)
            for prefix in PUBLISH_DENIED_PREFIXES):
         return False
-    return rel not in PUBLISH_DENIED_PATHS
+    name = Path(rel).name
+    if name in PUBLISH_DENIED_NAMES:
+        return False
+    if any(fnmatch.fnmatch(name, pattern) for pattern in PUBLISH_DENIED_NAME_GLOBS):
+        return False
+    return True
 
 
 def publish_branch_ok(value) -> bool:
@@ -1912,6 +1986,12 @@ def diff_paths(diff: str) -> tuple[list[str], str]:
     """Every path the verified diff touches, or why git cannot read it."""
     if not diff.strip():
         return [], ''
+    if re.search(
+        r'^(?:(?:new file|deleted file|old|new) mode 120000'
+        r'|index [0-9a-f]+\.\.[0-9a-f]+ 120000)$',
+        diff, re.M,
+    ):
+        return [], 'the verified patch creates or changes a symlink'
     done = subprocess.run(['git', 'apply', '--numstat', '-z', '-'],
                           input=diff, text=True, capture_output=True)
     if done.returncode != 0:
@@ -1926,10 +2006,12 @@ def diff_paths(diff: str) -> tuple[list[str], str]:
             paths.append(parts[2])
     # A rename's old path is not in --numstat; it has to travel with the
     # change, or moving a denied path out of `scripts/` would slip through.
+    # A C-quoted name carries escapes a plain comparison cannot read; refuse
+    # it rather than decode a path two ways.
     for match in re.finditer(r'^(?:rename|copy) (?:from|to) (.+)$', diff, re.M):
         value = match.group(1).strip()
-        if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
-            value = value[1:-1]
+        if value.startswith('"'):
+            return [], 'the verified patch quotes a rename or copy path'
         paths.append(value)
     return paths, ''
 
@@ -1951,6 +2033,15 @@ def publish_paths_problem(result: dict, changed_text: str, diff: str) -> str:
     if denied:
         return ('the patch touches paths the loop may not publish: '
                 + ', '.join(denied))
+    unreadable = [value for value in [*files, *changed, *touched]
+                  if not isinstance(value, str) or not clean_publish_path(value)]
+    if unreadable:
+        return ('the patch names a path the loop cannot read: '
+                + ', '.join(repr(value) for value in unreadable))
+    if not (set(files) == set(changed) == set(touched)):
+        return ('the patch file lists disagree: '
+                f'result.json {sorted(set(files))}, changed.txt {sorted(set(changed))}, '
+                f'diff {sorted(set(touched))}')
     return ''
 
 
@@ -1981,7 +2072,14 @@ def publish() -> int:
     verdict, counts = review_verdict(verified)
     if verdict in ('blocked', 'missing'):
         error(f'the review {verdict}: no pull request is opened')
-        comment_issue(verdict_text(verdict, counts))
+        # The verdict script patched the receipt; a blocked verdict caused by
+        # a 48 KB truncated diff is told separately from a finding.
+        try:
+            reviewed = json.loads((verified / 'loop-receipt.json').read_text())
+        except (OSError, ValueError):
+            reviewed = {}
+        truncated = bool((reviewed.get('review') or {}).get('diff_truncated'))
+        comment_issue(verdict_text(verdict, counts, truncated=truncated))
         return 1
     if verdict == 'advisory':
         notice(f'the review is advisory: {found_text(counts)}')
@@ -1996,6 +2094,19 @@ def publish() -> int:
     problem = publish_paths_problem(result, changed_text, diff)
     if problem:
         error(problem)
+        return 1
+    # The gate's diff is recorded twice: in result.json and by its sha256 in
+    # the receipt. A fix.diff that disagrees with either is not the patch the
+    # gate tested.
+    if result.get('diff') != diff:
+        error('fix.diff does not match the diff recorded in result.json')
+        return 1
+    patch = receipt.get('patch') or {}
+    encoded = diff.encode()
+    if (patch.get('sha256') != hashlib.sha256(encoded).hexdigest()
+            or patch.get('bytes') != len(encoded)
+            or set(patch.get('files') or []) != set(result.get('files') or [])):
+        error('fix.diff does not match the patch recorded in loop-receipt.json')
         return 1
     # The gate wrote the diff against the base commit; this job starts from
     # it, so the patch applies cleanly or not at all.
@@ -2269,9 +2380,14 @@ def report() -> int:
                         f'{run_url()}.'], check=True)
         # The branch is not attached to a pull request; remove it so a later
         # run does not trip over a stale one. `gh api` authenticates with
-        # GH_TOKEN, so the job keeps persisted checkout credentials off.
-        subprocess.run(['gh', 'api', '-X', 'DELETE',
-                        f'repos/{repo}/git/refs/heads/{branch}'], check=False)
+        # GH_TOKEN, so the job keeps persisted checkout credentials off. The
+        # branch comes from the fix job through an artifact, so it is checked
+        # against the loop's own prefix before it becomes a REST URL.
+        if publish_branch_ok(branch):
+            subprocess.run(['gh', 'api', '-X', 'DELETE',
+                            f'repos/{repo}/git/refs/heads/{branch}'], check=False)
+        else:
+            notice(f'the branch is not one the loop may delete: {branch!r}')
     return 0
 
 

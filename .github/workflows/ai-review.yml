@@ -118,6 +118,9 @@ on:
       review_pipelines:
         description: 'JSON list, one entry per pipeline: its slug, its status and its counts.'
         value: ${{ jobs.verdict.outputs.pipelines }}
+      review_truncated:
+        description: 'true when the diff was sliced at 48 KB and the review saw only part of it.'
+        value: ${{ jobs.verdict.outputs.truncated }}
     secrets:
       # All optional: which one is read is decided by `provider:`, and the
       # step that decides it fails with the name of the missing secret. A
@@ -505,6 +508,7 @@ jobs:
           COUNTS: ${{ steps.review_retry.outputs.findings_count_json || steps.review.outputs.findings_count_json }}
           REF: ${{ github.sha }}
           ATTEMPT: ${{ github.run_attempt }}
+          TRUNCATED: ${{ steps.diff.outputs.truncated || 'false' }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -531,6 +535,11 @@ jobs:
           attempt = os.environ.get('ATTEMPT') or ''
           if not attempt.isdigit() or int(attempt) < 1:
               sys.exit(f"::error::the run attempt {attempt!r} is not an attempt")
+
+          truncated_flag = (os.environ.get('TRUNCATED') or 'false').strip().lower()
+          if truncated_flag not in ('true', 'false'):
+              sys.exit(f"::error::the truncated flag {truncated_flag!r} is not true or false")
+          truncated = truncated_flag == 'true'
 
           status = os.environ.get('STATUS') or ''
           if status not in STATUSES:
@@ -584,6 +593,7 @@ jobs:
               'finding_counts': counts,
               'ref': ref,
               'attempt': int(attempt),
+              'truncated': truncated,
           }
           # The runner's own directory, not /tmp: two jobs on one machine must
           # not write the same name.
@@ -1019,6 +1029,7 @@ jobs:
       max_severity: ${{ steps.aggregate.outputs.max_severity }}
       ref: ${{ steps.aggregate.outputs.ref }}
       pipelines: ${{ steps.aggregate.outputs.pipelines }}
+      truncated: ${{ steps.aggregate.outputs.truncated }}
     steps:
       - name: Download the verdicts
         # Not exempt: a download that fails is a review that did not happen,
@@ -1060,7 +1071,7 @@ jobs:
           # The whole shape of a verdict. A file with a field nobody knows
           # about is a file somebody can hide something in.
           FIELDS = {'pipeline', 'status', 'max_severity', 'failed_count',
-                    'finding_counts', 'ref', 'attempt'}
+                    'finding_counts', 'ref', 'attempt', 'truncated'}
 
           expected = json.loads(os.environ['EXPECTED_PIPELINES'])
           expected_ref = os.environ['EXPECTED_REF']
@@ -1119,6 +1130,9 @@ jobs:
                   continue
               if verdict.get('ref') != expected_ref:
                   problems.append(f'{name}: it reviewed {verdict.get("ref")!r}, not {expected_ref}')
+                  continue
+              if not isinstance(verdict.get('truncated'), bool):
+                  problems.append(f'{name}: the truncated flag {verdict.get("truncated")!r} is not a boolean')
                   continue
               counts = verdict.get('finding_counts')
               if not isinstance(counts, dict):
@@ -1189,12 +1203,15 @@ jobs:
                   handle.write(f'finding_counts={json.dumps(counts, sort_keys=True)}\n')
                   handle.write(f'max_severity={max_severity}\n')
                   handle.write(f'ref={expected_ref}\n')
+                  truncated = any(v.get('truncated') for v in verdicts.values())
+                  handle.write('truncated=' + ('true' if truncated else 'false') + '\n')
                   handle.write('pipelines=' + json.dumps([
                       {
                           'pipeline': v.get('pipeline'),
                           'status': v.get('status'),
                           'max_severity': v.get('max_severity'),
                           'finding_counts': v.get('finding_counts') or {},
+                          'truncated': bool(v.get('truncated')),
                       }
                       for v in verdicts.values()
                   ]) + '\n')

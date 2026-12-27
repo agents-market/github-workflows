@@ -57,6 +57,21 @@ The verification job has no network egress control: a test may still reach
 the internet from the runner. What it does not have is a credential to reach
 the repository with.
 
+The test and the gate run under the same runner UID. The private `0700`
+directories and separate process groups keep ordinary test code away from the
+artifact paths, but they are not an OS sandbox: same-UID code can read
+`RUNNER_TEMP`, and a `setsid()` child can leave the process group. The
+boundary that contains it is that `verify` holds no token and no provider
+key — and `publish`, in a job that runs no model code, checks the artifact
+before pushing: `fix.diff` must equal the diff recorded in `result.json`, and
+the receipt's patch hash, byte count and file list must all agree.
+
+A review of a diff longer than 48 KB sees only the first 48 KB. That used to be
+reported only in a comment; the verdict now carries `truncated=true`, the
+reusable workflow exposes it as `review_truncated`, and the loop's second gate
+fails closed on it: a review that did not see the whole diff cannot clear the
+patch.
+
 The verify job brings its own package manager — `pnpm test` needs one — and
 nothing else: no CLI, no marketplace identity, no key. The setup it needs is
 `corepack enable`, and that is all it gets.
@@ -198,6 +213,7 @@ reported, and it blocks nothing.
 | `review.status` | the four answers above |
 | `review.finding_counts` | severity → count, summed over every review pipeline |
 | `review.max_severity` / `review.ref` | the worst severity found, and the commit the review looked at |
+| `review.diff_truncated` | whether the review saw only the first 48 KB of the diff; a truncated review blocks the patch |
 | `review.block_on` / `review.advisory_on` | the policy the verdict was made with, as it was read |
 | `autonomy.rung` | the rung the finding's path was under (`patch` by default) |
 | `autonomy.rule` | the `paths:` rule that chose it, or `source:<name>` when a source floor did (`secrets`, `osv`) |
