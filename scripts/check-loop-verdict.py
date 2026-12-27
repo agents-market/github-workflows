@@ -349,7 +349,8 @@ def main() -> int:
     def write_verdict(env: dict[str, str]) -> tuple[int, str, dict | None]:
         """Run the step that writes a verdict; return what it wrote."""
         with tempfile.TemporaryDirectory() as directory:
-            environment = {'PATH': os.environ.get('PATH', '')}
+            environment = {'PATH': os.environ.get('PATH', ''),
+                           'TRUNCATED': 'false'}
             environment.update(env)
             environment['RUNNER_TEMP'] = directory
             done = subprocess.run(
@@ -394,6 +395,19 @@ def main() -> int:
     check('a truncated diff is recorded in the verdict',
           code == 0 and body is not None and body.get('truncated') is True,
           out + json.dumps(body or {}))
+
+    code, out, body = write_verdict({
+        'SLUG': slug,
+        'STATUS': 'passed',
+        'MAX_SEVERITY': '',
+        'FAILED_COUNT': '0',
+        'COUNTS': json.dumps({}),
+        'REF': REF,
+        'ATTEMPT': ATTEMPT,
+        'TRUNCATED': '',
+    })
+    check('a missing truncated flag fails closed instead of passing as false',
+          code != 0 and body is None, out + json.dumps(body or {}))
 
     code, out, _body = write_verdict({
         'SLUG': '../escape',

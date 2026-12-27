@@ -37,7 +37,6 @@ than carry a copy.
 """
 from __future__ import annotations
 
-import base64
 import fnmatch
 import hashlib
 import json
@@ -196,14 +195,21 @@ def clean_env(extra: dict | None = None) -> dict:
 # ---------------------------------------------------------------- outputs
 
 
+# A heredoc delimiter carries 128 random bits, so a value cannot close its
+# own heredoc by guessing it.
+DELIMITER_BYTES = 16
+# ai-review.yml slices the diff at this size and marks the verdict truncated.
+REVIEW_DIFF_KB = 48
+
+
 def emit(name: str, value: str) -> None:
     """Write one step output, the way the runner's heredoc did."""
     path = os.environ.get('GITHUB_OUTPUT')
     if not path:
         return
-    delimiter = f'AGENTSMARKET_{secrets.token_hex(16)}'
+    delimiter = f'AGENTSMARKET_{secrets.token_hex(DELIMITER_BYTES)}'
     while delimiter in value:
-        delimiter = f'AGENTSMARKET_{secrets.token_hex(16)}'
+        delimiter = f'AGENTSMARKET_{secrets.token_hex(DELIMITER_BYTES)}'
     with open(path, 'a') as f:
         f.write(f'{name}<<{delimiter}\n{value}\n{delimiter}\n')
 
@@ -264,9 +270,9 @@ def error(text: str) -> None:
     print(f'::error::{text}')
 
 
-def git(*args: str, check: bool = True) -> int:
+def git(*args: str, check: bool = True, env: dict | None = None) -> int:
     """One git command, with git's own exit code when it fails."""
-    done = subprocess.run(['git', *args], capture_output=True, text=True)
+    done = subprocess.run(['git', *args], capture_output=True, text=True, env=env)
     if done.stdout:
         print(done.stdout, end='')
     if done.stderr:
@@ -740,16 +746,29 @@ def finding() -> int:
 
 
 def open_prs(repo: str) -> list[dict]:
-    """The open pull requests, with the body the two counters read."""
+    """Every open pull request, with the body the two counters read.
+
+    The REST list is paginated to the end: a fixed page cap undercounts the
+    ceiling on a repository with more open pull requests. An unreadable
+    answer is an error, not zero pull requests — a ceiling that fails open
+    is not a ceiling.
+    """
     out = subprocess.check_output([
-        'gh', 'pr', 'list', '--repo', repo, '--state', 'open',
-        '--limit', '100', '--json', 'number,body',
+        'gh', 'api', '--paginate', '--slurp',
+        f'repos/{repo}/pulls?state=open&per_page=100',
     ], text=True)
     try:
-        rows = json.loads(out or '[]')
-    except ValueError:
-        return []
-    return [row for row in rows if isinstance(row, dict)]
+        pages = json.loads(out or '[]')
+    except ValueError as error:
+        raise RuntimeError(f'gh api returned unreadable JSON: {error}') from error
+    if not isinstance(pages, list):
+        raise RuntimeError('gh api did not return a list of pull request pages')
+    rows: list[dict] = []
+    for page in pages:
+        if not isinstance(page, list):
+            raise RuntimeError('gh api returned a pull request page that is not a list')
+        rows.extend(row for row in page if isinstance(row, dict))
+    return rows
 
 
 def open_fix_prs(repo: str) -> int:
@@ -1600,15 +1619,33 @@ def push() -> int:
     # The fetch gives the lease the remote state to compare against; without
     # it the lease is satisfied by a branch that moved.
     #
-    # The token is passed as a transient extra header on the two commands that
-    # need it, after the tests, so it is never written into .git/config where
-    # model-written code could read it.
-    token = os.environ['GH_TOKEN']
-    basic = base64.b64encode(f'x-access-token:{token}'.encode()).decode()
-    auth = ['-c', f'http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}']
-    git(*auth, 'fetch', '-q', 'origin', f'+refs/heads/{branch}:refs/remotes/origin/{branch}',
-        check=False)
-    git(*auth, 'push', '--force-with-lease', 'origin', f'HEAD:{branch}')
+    # The token reaches git through a private 0700 askpass helper and a 0600
+    # file, not argv or .git/config: same-UID code in another job on a shared
+    # runner can read /proc/<pid>/cmdline for the life of the git process.
+    auth_dir = Path(tempfile.mkdtemp(
+        prefix='loop-auth-', dir=os.environ.get('RUNNER_TEMP') or None))
+    auth_dir.chmod(0o700)
+    try:
+        token_file = auth_dir / 'token'
+        token_file.write_text(os.environ['GH_TOKEN'])
+        token_file.chmod(0o600)
+        askpass = auth_dir / 'askpass.sh'
+        askpass.write_text(
+            '#!/bin/sh\n'
+            'case "$1" in\n'
+            '  Username*) printf "%s\\n" x-access-token ;;\n'
+            '  *) cat "$LOOP_TOKEN_FILE" ;;\n'
+            'esac\n')
+        askpass.chmod(0o700)
+        env = {**os.environ, 'GIT_ASKPASS': str(askpass),
+               'GIT_TERMINAL_PROMPT': '0',
+               'LOOP_TOKEN_FILE': str(token_file)}
+        git('fetch', '-q', 'origin',
+            f'+refs/heads/{branch}:refs/remotes/origin/{branch}',
+            check=False, env=env)
+        git('push', '--force-with-lease', 'origin', f'HEAD:{branch}', env=env)
+    finally:
+        shutil.rmtree(auth_dir, ignore_errors=True)
     return 0
 
 
@@ -1821,8 +1858,9 @@ def verdict_text(status: str, counts: dict, truncated: bool = False) -> str:
         head = ('The patch passed its tests, but the review produced no verdict, '
                 'and a review that did not run is not a clean review.')
     elif truncated:
-        head = ('The patch passed its tests, but the diff was truncated at 48 KB, '
-                'so the review only saw part of it and cannot clear the patch.')
+        head = (f'The patch passed its tests, but the diff was truncated at '
+                f'{REVIEW_DIFF_KB} KB, so the review only saw part of it and '
+                'cannot clear the patch.')
     else:
         head = (f'The patch passed its tests, but the review found {found_text(counts)} '
                 'at a severity `review.block_on` says must not ship '
@@ -1942,11 +1980,13 @@ PUBLISH_DENIED_PREFIXES = ('.git/', '.github/', '.agentsmarket/', 'scripts/')
 PUBLISH_DENIED_NAMES = frozenset({
     'package.json', 'package-lock.json', 'npm-shrinkwrap.json',
     'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'yarn.lock', 'bun.lockb',
-    'knip.json', '.npmrc',
+    'bun.lock', 'knip.json', '.npmrc', '.pnpmfile.cjs', '.yarnrc.yml',
+    'nx.json', 'turbo.json', 'Makefile', 'Dockerfile',
 })
 PUBLISH_DENIED_NAME_GLOBS = (
     'tsconfig*.json', 'vitest.config.*', 'jest.config.*', 'vite.config.*',
-    'babel.config.*', 'rollup.config.*', 'eslint.config.*', 'knip.config.*',
+    'babel.config.*', '.babelrc*', 'rollup.config.*', 'eslint.config.*',
+    'knip.config.*', 'webpack.config.*', 'playwright.config.*',
 )
 BRANCH_NAME = re.compile(r'^agentsmarket/fix-[A-Za-z0-9][A-Za-z0-9._-]*$')
 

@@ -508,7 +508,7 @@ jobs:
           COUNTS: ${{ steps.review_retry.outputs.findings_count_json || steps.review.outputs.findings_count_json }}
           REF: ${{ github.sha }}
           ATTEMPT: ${{ github.run_attempt }}
-          TRUNCATED: ${{ steps.diff.outputs.truncated || 'false' }}
+          TRUNCATED: ${{ steps.diff.outputs.truncated }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -536,7 +536,7 @@ jobs:
           if not attempt.isdigit() or int(attempt) < 1:
               sys.exit(f"::error::the run attempt {attempt!r} is not an attempt")
 
-          truncated_flag = (os.environ.get('TRUNCATED') or 'false').strip().lower()
+          truncated_flag = (os.environ.get('TRUNCATED') or '').strip().lower()
           if truncated_flag not in ('true', 'false'):
               sys.exit(f"::error::the truncated flag {truncated_flag!r} is not true or false")
           truncated = truncated_flag == 'true'

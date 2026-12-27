@@ -2137,7 +2137,10 @@ with open(os.environ["GITHUB_OUTPUT"], "a") as f:
             'packages/core/package.json', 'packages/adapters/http/package.json',
             'packages/core/package-lock.json', 'knip.json', 'vitest.config.ts',
             'tsconfig.json', 'packages/core/tsconfig.build.json',
-            'pnpm-lock.yaml', '.npmrc',
+            'pnpm-lock.yaml', '.npmrc', '.pnpmfile.cjs', '.yarnrc.yml',
+            '.babelrc', '.babelrc.json', 'nx.json', 'turbo.json',
+            'webpack.config.js', 'playwright.config.ts', 'Makefile',
+            'Dockerfile',
         ) if loop_fix.publish_path_allowed(rel)]
         allowed = loop_fix.publish_path_allowed('packages/core/src/a.ts')
         check('workspace manifests and build configs cannot be published',
@@ -2255,8 +2258,8 @@ with open(os.environ["GITHUB_OUTPUT"], "a") as f:
             'import json, os, sys\n'
             'with open(os.environ["GH_LOG"], "a") as f:\n'
             '    f.write(" ".join(sys.argv[1:]) + "\\n")\n'
-            'if sys.argv[1:3] == ["pr", "list"]:\n'
-            f'    print(json.dumps({rows!r}))\n')
+            'if sys.argv[1:4] == ["api", "--paginate", "--slurp"]:\n'
+            f'    print(json.dumps([{rows!r}]))\n')
         (bin_dir / 'gh').chmod(0o755)
         saved_path = os.environ.get('PATH', '')
         saved_log = os.environ.get('GH_LOG')
@@ -2275,8 +2278,27 @@ with open(os.environ["GITHUB_OUTPUT"], "a") as f:
         called = log.read_text() if log.is_file() else ''
         check('ceiling counts every open PR and matches an issue number exactly',
               open_count == 1 and duplicate == 1 and missing == 0
-              and '--limit 100' in called,
+              and 'pulls?state=open&per_page=100' in called,
               f'{open_count} {duplicate} {missing} {called}')
+
+    @case('a malformed pull request listing fails closed')
+    def _(tmp: Path) -> None:
+        bin_dir = tmp / 'bin'
+        bin_dir.mkdir()
+        (bin_dir / 'gh').write_text(
+            '#!/usr/bin/env python3\n'
+            'print("not json")\n')
+        (bin_dir / 'gh').chmod(0o755)
+        saved_path = os.environ.get('PATH', '')
+        os.environ['PATH'] = f'{bin_dir}:{saved_path}'
+        failed_closed = False
+        try:
+            loop_fix.open_fix_prs('o/r')
+        except RuntimeError:
+            failed_closed = True
+        finally:
+            os.environ['PATH'] = saved_path
+        check('a malformed pull request listing fails closed', failed_closed)
 
     @case('a plain step output cannot smuggle a newline')
     def _(tmp: Path) -> None:
