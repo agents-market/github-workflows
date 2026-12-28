@@ -249,7 +249,23 @@ def review_limits() -> dict:
     }
 
 
-def build_inputs(env: dict, max_issues: int = 3) -> dict:
+def review_refute() -> bool:
+    """Whether this repository asks the review to refute its findings."""
+    doc = load_yaml(POLICY_FILE)
+    review = doc.get('review') or {}
+    value = review.get('refute') if isinstance(review, dict) else None
+    if value is None:
+        raw = (os.environ.get('REFUTE') or '').strip().lower()
+        return raw == 'true'
+    if isinstance(value, bool):
+        return value
+    raw = str(value).strip().lower()
+    if raw in ('true', 'false'):
+        return raw == 'true'
+    raise SystemExit(f'::error::`review.refute` must be a boolean, got {value!r}')
+
+
+def build_inputs(env: dict, max_issues: int = 3, refute: bool = False) -> dict:
     """The `lazy-review` inputs."""
     return {
         'scope': env['SCOPE'] or env['DEFAULT_SCOPE'],
@@ -259,6 +275,7 @@ def build_inputs(env: dict, max_issues: int = 3) -> dict:
         # One finding becomes one issue; the policy's ceiling on new issues
         # is the pipeline's ceiling on findings. Zero means the schema's max.
         'max_findings': max_issues or 50,
+        'refute': refute,
         'dry_run': env['DRY_RUN'] == 'true',
         'repo': env['GITHUB_REPOSITORY'],
         'run_url': (f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}"
@@ -274,7 +291,7 @@ def run() -> int:
     limits = review_limits()
     print(f"::notice::review limits: max_open_prs={limits['max_open_prs']}, "
           f"max_issues_per_run={limits['max_issues_per_run']}")
-    inputs = json.dumps(build_inputs(env, limits['max_issues_per_run']))
+    inputs = json.dumps(build_inputs(env, limits['max_issues_per_run'], review_refute()))
     pipeline_path = os.environ.get('PIPELINE_PATH', '')
     for attempt in (1, 2):
         done = subprocess.run([
