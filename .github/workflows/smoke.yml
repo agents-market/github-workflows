@@ -86,7 +86,7 @@ jobs:
       # and a check that installs its own dependency is a check whose
       # dependency can go missing without anyone noticing.
       - name: Install the published runtime
-        run: npm install --no-save --no-audit --no-fund @agentsmarket/pipeline-runtime@latest yaml
+        run: npm install --no-save --no-audit --no-fund @agentsmarket/pipeline-runtime@latest yaml typescript
 
       - name: The GitLab review renders what it says
         run: node scripts/check-gitlab-review.mjs
@@ -155,6 +155,13 @@ jobs:
       # throwaway git repository with a fake runner.
       - name: The proof gate classifies only assertion failures as proof
         run: python3 scripts/check-loop-proof.py
+
+      # Deterministic detectors are zero-key and report-only: the fixture gate
+      # (no-op/crash/hang and base-copy decoy), the precision-first inline
+      # policy, the runner's base suppression/caps/posting and the workflow
+      # wiring are checked against throwaway repositories and a fake gh.
+      - name: Deterministic detectors keep their fixture, policy and posting rules
+        run: python3 scripts/check-detectors.py
 
       # The review's verdict is what the loop's second gate reads, and the code
       # that produces it lives in a workflow file: nothing runs it until GitHub
