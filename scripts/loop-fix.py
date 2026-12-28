@@ -11,9 +11,9 @@ request text — lives here, and the workflow calls one subcommand per step.
 
 The code moved; it did not change. Every subcommand takes the same environment
 variables the workflow step it replaces took, writes the same files
-(`/tmp/finding.json`, `/tmp/lazy-fix-inputs.json`, `/tmp/result.json`,
-`/tmp/changed.txt`), prints the same notices and errors, and writes the same
-`GITHUB_OUTPUT` keys. `scripts/check-loop-fix.py` checks that, without a
+(`finding.json`, `lazy-fix-inputs.json`, `result.json`, `changed.txt`) under
+the job's `RUNNER_TEMP`, prints the same notices and errors, and writes the
+same `GITHUB_OUTPUT` keys. `scripts/check-loop-fix.py` checks that, without a
 network and without a token.
 
 The gate is not here: `scripts/loop-gate.py` decides whether a patch may become
@@ -50,11 +50,16 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-# The same three files the workflow used, in the same places. The paths are
+# Per-run files live under RUNNER_TEMP, not /tmp: two jobs on one self-hosted
+# machine share /tmp and read each other's finding or result. The paths are
 # read from the environment so a check can point them at a temporary
 # directory; the defaults are what the workflow gets.
-FINDING_FILE = Path(os.environ.get('FINDING_FILE') or '/tmp/finding.json')
-INPUTS_FILE = Path(os.environ.get('INPUTS_FILE') or '/tmp/lazy-fix-inputs.json')
+def run_file(name: str) -> Path:
+    return Path(os.environ.get('RUNNER_TEMP') or '/tmp') / name
+
+
+FINDING_FILE = Path(os.environ.get('FINDING_FILE') or run_file('finding.json'))
+INPUTS_FILE = Path(os.environ.get('INPUTS_FILE') or run_file('lazy-fix-inputs.json'))
 
 # Linux caps one argv string at 128 KB. Above that `--inputs <json>` dies with
 # `OSError: [Errno 7] Argument list too long`, which names neither the flag nor
@@ -69,14 +74,14 @@ def inputs_argv(payload: str) -> list[str]:
     if len(payload.encode('utf-8')) > ARG_LIMIT:
         return ['--inputs-file', str(INPUTS_FILE)]
     return ['--inputs', payload]
-RESULT_FILE = Path(os.environ.get('RESULT_FILE') or '/tmp/result.json')
-CHANGED_FILE = Path(os.environ.get('CHANGED_FILE') or '/tmp/changed.txt')
-FAILURE_FILE = Path(os.environ.get('FAILURE_FILE') or '/tmp/last-failure.json')
+RESULT_FILE = Path(os.environ.get('RESULT_FILE') or run_file('result.json'))
+CHANGED_FILE = Path(os.environ.get('CHANGED_FILE') or run_file('changed.txt'))
+FAILURE_FILE = Path(os.environ.get('FAILURE_FILE') or run_file('last-failure.json'))
 
 # The refusal the last attempt left on the issue. The finding step reads it
 # and the fix step tells the model, so a second attempt knows what the first
 # one broke.
-PREVIOUS_FILE = Path(os.environ.get('PREVIOUS_FILE') or '/tmp/previous-refusal.txt')
+PREVIOUS_FILE = Path(os.environ.get('PREVIOUS_FILE') or run_file('previous-refusal.txt'))
 
 # The refusal the loop writes on the issue, in a form the next run can read.
 REFUSAL_MARKER = re.compile(r'<!-- agentsmarket-refusal: (.*?) -->', re.S)
@@ -112,7 +117,7 @@ def gate_outputs(directory: Path | None = None) -> dict[str, Path]:
 GATE_OUTPUTS = gate_outputs()
 
 # The receipt the gate writes: one JSON per run, and it survives the log.
-RECEIPT_FILE = Path(os.environ.get('RECEIPT_FILE') or '/tmp/loop-receipt.json')
+RECEIPT_FILE = Path(os.environ.get('RECEIPT_FILE') or run_file('loop-receipt.json'))
 
 # The repository the run is in. The workflow exports GITHUB_WORKSPACE.
 WORKSPACE = Path(os.environ.get('GITHUB_WORKSPACE') or '.').resolve()

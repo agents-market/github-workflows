@@ -2388,6 +2388,42 @@ with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               and receipt.get('review', {}).get('status') == 'blocked',
               out + called + json.dumps(receipt)[:300])
 
+    @case('per-run files default under RUNNER_TEMP so parallel jobs do not share /tmp')
+    def _(tmp: Path) -> None:
+        names = ('FINDING_FILE', 'INPUTS_FILE', 'RESULT_FILE', 'CHANGED_FILE',
+                 'FAILURE_FILE', 'PREVIOUS_FILE', 'RECEIPT_FILE')
+        probe = (
+            'import importlib.util, json\n'
+            f'spec = importlib.util.spec_from_file_location("loop_fix", {str(FIX)!r})\n'
+            'mod = importlib.util.module_from_spec(spec)\n'
+            'spec.loader.exec_module(mod)\n'
+            f'print(json.dumps({{name: str(getattr(mod, name)) for name in {list(names)!r}}}))\n'
+        )
+        seen = {}
+        wrong = []
+        for job in ('runner-a', 'runner-b'):
+            runner_temp = tmp / job
+            runner_temp.mkdir()
+            env = {key: value for key, value in os.environ.items()
+                   if key not in (*names, 'RUNNER_TEMP')}
+            env['RUNNER_TEMP'] = str(runner_temp)
+            done = subprocess.run([sys.executable, '-c', probe], env=env,
+                                  capture_output=True, text=True)
+            if done.returncode != 0:
+                wrong.append(f'{job}: {done.stderr.strip()}')
+                continue
+            paths = json.loads(done.stdout)
+            seen[job] = paths
+            for name in names:
+                path = Path(paths[name])
+                if not path.is_relative_to(runner_temp):
+                    wrong.append(f'{job} {name}={path}')
+        distinct = (len(seen) == 2
+                    and all(seen['runner-a'][name] != seen['runner-b'][name]
+                            for name in names))
+        check('per-run files default under RUNNER_TEMP so parallel jobs do not share /tmp',
+              not wrong and distinct, '; '.join(wrong) or 'paths collided')
+
     for name, fn in cases:
         with tempfile.TemporaryDirectory() as directory:
             try:
