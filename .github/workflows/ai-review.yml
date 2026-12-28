@@ -32,7 +32,7 @@ on:
         description: 'Pin the security audit to this version. Defaults to the current release; an unpinned pipeline is a transitive download in a job with write access.'
         required: false
         type: string
-        default: '3.5.0'
+        default: '3.4.9'
       style_version:
         description: 'Pin the style review to this version. Two inputs, not one: the two pipelines are released on their own schedule, so a version that fits one of them does not exist for the other.'
         required: false
@@ -209,7 +209,7 @@ jobs:
         # ${{ matrix.pipeline.x }} renders as nothing.
         pipeline:
           - slug: code-review-security-audit
-            version: ${{ inputs.audit_version || '3.5.0' }}
+            version: ${{ inputs.audit_version || '3.4.9' }}
             focus_area: ${{ inputs.focus_area || 'security' }}
             severity: ${{ inputs.severity || 'medium' }}
             label: security audit
