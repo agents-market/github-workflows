@@ -152,8 +152,9 @@ def verified_dir() -> Path:
 TEST_CAP = 120_000
 SOURCE_CAP = 200_000
 # Five files: the finding's file, the other files it locates, its imports,
-# and the test that proves the fix. Three cut the imports off the moment a
-# source had a test beside it.
+# and the test that proves the fix. Caller/sibling files are optional and
+# come after tests, displacing related candidates first; tests are never cut
+# for optional context.
 MAX_SOURCE_FILES = 5
 # What TypeScript writes for a module, and what it leaves out of an import.
 MODULE_SUFFIXES = ('.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs')
@@ -1033,6 +1034,181 @@ def imports_of(text: str) -> list[str]:
     return re.findall(r"""from\s+['"]([^'"]+)['"]""", text)
 
 
+# Generic name words that do not make two handlers siblings on their own.
+SIBLING_STOPWORDS = {
+    'the', 'and', 'for', 'from', 'with', 'src', 'test', 'tests', 'index',
+    'default', 'async', 'function', 'const', 'export', 'return', 'handle',
+    'get', 'set', 'run', 'make', 'build', 'create', 'update', 'process',
+    'call', 'main', 'data', 'value', 'item', 'items', 'list', 'result',
+}
+TS_KEYWORDS = {
+    'if', 'for', 'while', 'switch', 'catch', 'function', 'return', 'else',
+    'try', 'do', 'with', 'constructor', 'class', 'new',
+}
+TS_FUNCTION_PATTERNS = (
+    re.compile(r'^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\('),
+    re.compile(r'^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>)'),
+    re.compile(r'^\s*(?:export\s+)?(?:default\s+)?(?:public\s+|private\s+|protected\s+)?(?:static\s+)?(?:async\s+)?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?::[^{]+)?\{'),
+)
+CALLER_LIMIT = 5
+SIBLING_LIMIT = 3
+
+
+def walk_ts_sources(root: Path):
+    """TS/JS files under the repo, without secrets, oversize files or copies."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames
+                       if d not in {
+                           '.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.agentsmarket',
+                       }
+                       and not (Path(dirpath) / d / '.git').exists()]
+        for name in filenames:
+            path = Path(dirpath) / name
+            if path.suffix not in MODULE_SUFFIXES:
+                continue
+            rel = path.relative_to(root).as_posix()
+            if SECRET_PATH.search(rel):
+                continue
+            try:
+                if path.stat().st_size > TEST_CAP:
+                    continue
+            except OSError:
+                continue
+            yield path, rel
+
+
+def brace_end(lines: list[str], start_index: int) -> int:
+    """The 1-based last line of a brace body that starts at start_index."""
+    depth = 0
+    seen = False
+    for index in range(start_index, len(lines)):
+        line = re.sub(r'//.*', '', lines[index])
+        for ch in line:
+            if ch == '{':
+                depth += 1
+                seen = True
+            elif ch == '}':
+                depth -= 1
+        if seen and depth <= 0:
+            return index + 1
+        if not seen and ';' in line:
+            return index + 1
+    return len(lines)
+
+
+def ts_function_names(text: str) -> list[tuple[str, int, int]]:
+    """Declared TS/JS functions, arrows and methods with their line spans."""
+    lines = text.splitlines()
+    found = []
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith('//') or stripped.startswith('*'):
+            continue
+        for pattern in TS_FUNCTION_PATTERNS:
+            match = pattern.search(line)
+            if not match:
+                continue
+            name = match.group(1)
+            if name in TS_KEYWORDS:
+                continue
+            found.append((name, index + 1, brace_end(lines, index)))
+            break
+    return found
+
+
+def finding_line(finding: dict, source_text: str) -> int:
+    """The 1-based line a finding points at, or its snippet's line."""
+    try:
+        return int(finding.get('start_line'))
+    except (TypeError, ValueError):
+        pass
+    location = str(finding.get('location') or '')
+    match = re.search(r':(\d+)', location)
+    if match:
+        return int(match.group(1))
+    snippet = str(finding.get('snippet') or '').strip().splitlines()
+    if snippet:
+        needle = snippet[0].strip()
+        for index, line in enumerate(source_text.splitlines()):
+            if needle and (line.strip() == needle or needle in line):
+                return index + 1
+    return 1
+
+
+def target_call_names(finding: dict, source_text: str) -> list[str]:
+    """The enclosing function or method name a caller would reference."""
+    line = finding_line(finding, source_text)
+    functions = ts_function_names(source_text)
+    containing = [fn for fn in functions if fn[1] <= line <= fn[2]]
+    if containing:
+        containing.sort(key=lambda fn: (-fn[1], fn[2] - fn[1]))
+        return [containing[0][0]]
+    preceding = [fn for fn in functions if fn[1] <= line]
+    if preceding:
+        preceding.sort(key=lambda fn: -fn[1])
+        return [preceding[0][0]]
+    snippet = str(finding.get('snippet') or '')
+    names = [name for name in re.findall(r'\b([A-Za-z_$][\w$]*)\s*\(', snippet)
+             if name not in TS_KEYWORDS]
+    return names[:1]
+
+
+def name_tokens(name: str) -> set[str]:
+    spaced = re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', name).replace('_', ' ')
+    return {part.lower() for part in spaced.split()
+            if len(part) > 2 and part.lower() not in SIBLING_STOPWORDS}
+
+
+def dependency_candidates(root: Path, source: Path, finding: dict,
+                          source_text: str) -> tuple[list[str], list[str]]:
+    """Caller files and cross-file sibling handlers for the finding's function.
+
+    Callers are files that reference the enclosing function. Siblings are files
+    that declare a function sharing a meaningful name token with it; same-file
+    siblings are already in the primary file. Both are optional context and
+    never include secrets or oversized files.
+    """
+    if source.suffix not in MODULE_SUFFIXES:
+        return [], []
+    names = target_call_names(finding, source_text)
+    if not names:
+        return [], []
+    tokens: set[str] = set()
+    for name in names:
+        tokens |= name_tokens(name)
+    callers = []
+    siblings = []
+    source_resolved = source.resolve()
+    # shortcut: TS/JS caller/sibling matching is regex and brace based, not a
+    # parser; upgrade to a real parser if false spans reach the receipt.
+    for path, rel in walk_ts_sources(root):
+        if path.resolve() == source_resolved or path.is_dir():
+            continue
+        try:
+            text = path.read_text(errors='replace')
+        except OSError:
+            continue
+        if not TEST_FILE.search(path.name):
+            calls = 0
+            refs = 0
+            for name in names:
+                calls += len(re.findall(rf'\b{re.escape(name)}\s*\(', text))
+                refs += len(re.findall(rf'\b{re.escape(name)}\b', text))
+            if refs:
+                callers.append((-(calls * 2 + refs), len(rel), rel))
+            shared = 0
+            for fn, _, _ in ts_function_names(text):
+                if fn in names:
+                    continue
+                shared += len(tokens & name_tokens(fn))
+            if shared:
+                siblings.append((-shared, len(rel), rel))
+    callers.sort()
+    siblings.sort()
+    return ([rel for _, _, rel in callers[:CALLER_LIMIT]],
+            [rel for _, _, rel in siblings[:SIBLING_LIMIT]])
+
+
 def build_inputs(root: Path, finding: dict, env: dict) -> dict:
     """The `lazy-fix` inputs: the source file, its tests, and the context."""
     rel = clean_rel(finding['path'])
@@ -1050,12 +1226,14 @@ def build_inputs(root: Path, finding: dict, env: dict) -> dict:
         return body
 
     files = {rel: read(source, SOURCE_CAP)}
+    roles = {rel: 'finding'}
     # The finding's other named files come before imports and tests: a
     # multi-file finding names the sibling handlers and the contract it
     # talks about, and the cap keeps the head.
     for candidate_rel in located_candidates(finding, source, root):
         if candidate_rel not in files:
             files[candidate_rel] = read(root / candidate_rel, TEST_CAP)
+            roles[candidate_rel] = 'located'
     # The finding's file first, then the modules it imports. A finding can
     # point at a test ("this behaviour is not asserted"): the file that has
     # to change is then the module the test imports, and a fixer shown only
@@ -1069,6 +1247,7 @@ def build_inputs(root: Path, finding: dict, env: dict) -> dict:
         imported_rel = imported.relative_to(root).as_posix()
         if imported_rel not in files and imported.stat().st_size <= SOURCE_CAP:
             files[imported_rel] = read(imported, SOURCE_CAP)
+            roles[imported_rel] = 'import'
 
     previous = previous_refusal()
     if previous:
@@ -1085,26 +1264,54 @@ def build_inputs(root: Path, finding: dict, env: dict) -> dict:
             broke_rel = candidate.relative_to(root).as_posix()
             if broke_rel not in files and candidate.stat().st_size <= TEST_CAP:
                 files[broke_rel] = read(candidate, TEST_CAP)
+                roles[broke_rel] = 'refusal-test'
 
     for _, path in collect_tests(root, source)[:3]:
         test_rel = path.relative_to(root).as_posix()
         if test_rel not in files:
             files[test_rel] = read(path, TEST_CAP)
+            roles[test_rel] = 'test'
+
+    # Optional dependencies come after source, imports and tests, and before
+    # related candidates, so a cap never displaces the test or the fix file.
+    callers, siblings = dependency_candidates(root, source, finding, files[rel])
+    for candidate_rel in callers:
+        if candidate_rel not in files and (root / candidate_rel).stat().st_size <= TEST_CAP:
+            files[candidate_rel] = read(root / candidate_rel, TEST_CAP)
+            roles[candidate_rel] = 'caller'
+    for candidate_rel in siblings:
+        if candidate_rel not in files and (root / candidate_rel).stat().st_size <= TEST_CAP:
+            files[candidate_rel] = read(root / candidate_rel, TEST_CAP)
+            roles[candidate_rel] = 'sibling'
 
     text = ' '.join(str(finding.get(key) or '') for key in
                     ('title', 'what', 'problem', 'fix', 'if_skipped'))
     for candidate_rel in related_candidates(text, source, root):
         if candidate_rel not in files:
             files[candidate_rel] = read(root / candidate_rel, TEST_CAP)
+            roles[candidate_rel] = 'related'
+
+    selected = dict(list(files.items())[:MAX_SOURCE_FILES])
+    omitted = [file_rel for file_rel in files if file_rel not in selected]
+    cap_note = ''
+    if omitted:
+        named = ', '.join(f'{file_rel} ({roles.get(file_rel, "file")})'
+                          for file_rel in omitted[:12])
+        cap_note = (f'Optional context omitted by the {MAX_SOURCE_FILES}-file cap: {named}. '
+                    'Those files were not supplied; report not_supplied for omitted '
+                    'callers or siblings in impact instead of claiming parity or caller safety.')
 
     context = (env.get('REPO_CONTEXT') or '').strip()
-    context = (context + '\n' if context else '') + (
+    base_context = (
         'Tests live under tests/ or match *.test.* / *.spec.*; a test placed anywhere else '
         f'never runs. The caller runs: {env["TEST_COMMAND"]}. '
         'The new test must FAIL on the code as it is now and pass on the fixed code: '
         'a test the old code already passes guards nothing, and the caller throws the '
         'patch away.'
     )
+    if cap_note:
+        base_context = f'{base_context}\n{cap_note}'
+    context = (context + '\n' if context else '') + base_context
     if previous:
         # A second attempt that knows what the first one broke is worth more
         # than a second attempt that repeats it.
@@ -1134,7 +1341,7 @@ def build_inputs(root: Path, finding: dict, env: dict) -> dict:
         'model': env['MODEL'],
         'finding': finding,
         # The order is the priority: the pipeline keeps the first `max_files`.
-        'source_files': dict(list(files.items())[:MAX_SOURCE_FILES]),
+        'source_files': selected,
         'repo_context': context[:4000],
         'require_test': (env.get('REQUIRE_TEST') or 'true') == 'true',
         'max_files': MAX_SOURCE_FILES,
@@ -1309,6 +1516,11 @@ def failure_reason(failure_path: Path | None = None,
     if match:
         line = ' '.join(match.group(0).split())
         reason = f'{reason} — {line[:240]}'
+    elif (reason == 'the finding is not real in the current checkout'
+          and detail.strip()):
+        # The analysis explanation names the evidence (already fixed, wrong
+        # claim, missing code); carry it to the reader of the refusal.
+        reason = f'{reason} — {" ".join(detail.split())[:240]}'
     advice = refusal_advice(reason, failure, receipt_path)
     return f'{reason}\n\n{advice}' if advice else reason
 
