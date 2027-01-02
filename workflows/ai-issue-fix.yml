@@ -160,7 +160,7 @@ jobs:
       provider: ${{ vars.LAZY_FIX_REVIEW_PROVIDER || 'minimax' }}
       model: ${{ vars.LAZY_FIX_REVIEW_MODEL }}
       cli_version: ${{ vars.AGENTSMARKET_CLI_VERSION || '0.36.0' }}
-      audit_version: ${{ vars.AGENTSMARKET_AUDIT_VERSION || '3.4.9' }}
+      audit_version: ${{ vars.AGENTSMARKET_AUDIT_VERSION || '3.5.0' }}
       style_version: ${{ vars.AGENTSMARKET_STYLE_VERSION || '3.3.9' }}
       diff_artifact: loop-verified-${{ github.run_id }}-${{ github.run_attempt }}
     secrets:
