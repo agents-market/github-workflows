@@ -1,0 +1,34 @@
+{
+  "detectors": [
+    {
+      "id": "doc-comment-mismatch",
+      "globs": ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs"],
+      "inline": false,
+      "description": "A changed function whose adjacent doc comment names another identifier."
+    },
+    {
+      "id": "lenient-number-parse",
+      "globs": ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs"],
+      "inline": false,
+      "description": "parseInt/Number/parseFloat/unary + over an untrusted string without a full-string guard."
+    },
+    {
+      "id": "float-base-units",
+      "globs": ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs"],
+      "inline": false,
+      "description": "JS number conversion or Math on token base-unit amounts above 2^53."
+    },
+    {
+      "id": "unbounded-accumulation",
+      "globs": ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs"],
+      "inline": false,
+      "description": "push/concat/string += inside a loop or stream without a length cap."
+    },
+    {
+      "id": "in-place-file-write",
+      "globs": ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs"],
+      "inline": false,
+      "description": "writeFile/truncate/createWriteStream over a config or state file without temp+rename."
+    }
+  ]
+}

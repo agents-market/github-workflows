@@ -1,0 +1,103 @@
+# Deterministic review — zero-key, report-only PR detectors.
+#
+# The logic lives in scripts/detector-runner.py and scripts/detectors/ at
+# LOOP_GATE_REF; this file owns the trigger and nothing else. It never calls a
+# model, never needs a secret and never fails the pull request for a finding:
+# findings go into one sticky summary comment and, only for detectors whose
+# manifest entry is `inline: true`, inline comments on added/changed lines.
+#
+# All first-pack detectors start summary-only. A rule enters `inline` only
+# after fixtures and a recorded precision result (scripts/check-detectors.py).
+# This is the consumer copy; agents-market/loop syncs it with
+# scripts/sync-workflows.sh, which pins LOOP_GATE_REF.
+name: Deterministic Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_call:
+    inputs:
+      scripts_ref:
+        description: 'Ref of agents-market/github-workflows to fetch the runner and detectors from.'
+        required: false
+        type: string
+        default: latest
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: deterministic-review-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # On a pull request in this repository the PR's own commit has the new
+  # runner and detectors; a reusable caller passes scripts_ref (default
+  # latest) or gets the latest released scripts.
+  LOOP_GATE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.scripts_ref || 'latest' }}
+
+jobs:
+  detect:
+    name: Deterministic review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Fetch the detector runner and detectors
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/detectors"
+          for script in detector-runner.py detector_fixtures.py; do
+            curl -fsSL "https://raw.githubusercontent.com/agents-market/github-workflows/${LOOP_GATE_REF}/scripts/${script}" -o "$RUNNER_TEMP/${script}"
+          done
+          for file in manifest.json _common.mjs _ts.mjs doc-comment-mismatch.mjs lenient-number-parse.mjs float-base-units.mjs unbounded-accumulation.mjs in-place-file-write.mjs; do
+            curl -fsSL "https://raw.githubusercontent.com/agents-market/github-workflows/${LOOP_GATE_REF}/scripts/detectors/${file}" -o "$RUNNER_TEMP/detectors/${file}"
+          done
+          python3 -m py_compile "$RUNNER_TEMP/detector-runner.py" "$RUNNER_TEMP/detector_fixtures.py"
+      - name: Install the TypeScript parser in the runner tool dir
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/detector-tools"
+          npm install --prefix "$RUNNER_TEMP/detector-tools" --no-save --no-audit --no-fund --ignore-scripts typescript@5
+      - name: Run deterministic detectors
+        env:
+          DETECTOR_RESULT: ${{ runner.temp }}/detector-result.json
+          DETECTOR_REPORT: ${{ runner.temp }}/detector-report.md
+          DETECTOR_TYPESCRIPT_DIR: ${{ runner.temp }}/detector-tools/node_modules
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 "$RUNNER_TEMP/detector-runner.py" run \
+            --repo-dir . --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --manifest "$RUNNER_TEMP/detectors/manifest.json" \
+            --detectors-dir "$RUNNER_TEMP/detectors" \
+            --out "$DETECTOR_RESULT" --report "$DETECTOR_REPORT"
+      - name: Write the step summary
+        if: always()
+        env:
+          DETECTOR_REPORT: ${{ runner.temp }}/detector-report.md
+        run: |
+          if [ -f "$DETECTOR_REPORT" ]; then cat "$DETECTOR_REPORT" >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Post the deterministic review comments
+        if: always() && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DETECTOR_RESULT: ${{ runner.temp }}/detector-result.json
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ -f "$DETECTOR_RESULT" ]; then
+            python3 "$RUNNER_TEMP/detector-runner.py" comment \
+              --repo "${{ github.repository }}" \
+              --pr "${{ github.event.pull_request.number }}" \
+              --head "$HEAD_SHA" \
+              --result-file "$DETECTOR_RESULT"
+          fi

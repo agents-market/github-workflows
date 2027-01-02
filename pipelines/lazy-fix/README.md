@@ -22,42 +22,32 @@ that replace them, and the caller applies them.
 
 ## The two stages
 
-1. **`analyze_finding`** — is the finding real in the code it was given? The
-   quoted lines are the evidence: when they are not in the file, or do not
-   support the claim, `is_real` is false and there is nothing to fix. It also
-   records `claim_check` (the reviewer's citation and claimed consequence
-   verified independently, with a note) and `fix_shape` (where the invariant
-   belongs: local fix, sibling sweep, caller impact or a human decision). A
-   wrong citation or unreachable consequence does not make a real defect
-   unreal.
+1. **`analyze_finding`** — is the finding real in the supplied code? The
+   quoted lines are the evidence: a missing quote or a claim they do not
+   support makes `is_real` false. It also returns `claim_check` (the citation
+   and claimed consequence verified independently, with a note) and
+   `fix_shape` (local fix, sibling sweep, caller impact or human decision).
+   A wrong citation does not make a real defect unreal.
 2. **`propose_fix`** — the patch: one to `max_files` edits, each an exact
-   `old_snippet` and its `new_snippet`, plus an explanation and a test when
-   one is asked for. Before editing it checks sibling functions and callers
-   for parity and reliance, and after editing it states the touched
-   function's full contract in `contract_check` and records what it compared
-   in `impact` (`siblings`, `callers`, `contract`) — or `not_supplied` when
-   the file was not given. A general invariant test asserts the rule across
-   every branch/pool/mode, not only the reported symptom. When the finding
-   is not mechanically fixable it writes no patch and returns the
-   **proposal** instead: the problem, two options, the cost, the risk, the
-   acceptance criteria, and what would prove it wrong. With `mode: propose`
-   it writes that proposal and no patch, whatever the first pass said.
+   `old_snippet` and `new_snippet`, plus an explanation and a test when one is
+   asked for. It checks siblings and callers for parity and reliance, states
+   the touched function's contract in `contract_check`, and records what it
+   compared in `impact` (`siblings`, `callers`, `contract`; `not_supplied`
+   when the file was not given). A test asserts the rule across every
+   branch/pool/mode, not only the reported symptom. When the finding is not
+   mechanically fixable it writes no patch and returns the **proposal**
+   instead: problem, two options, cost, risk, acceptance criteria, and what
+   would prove it wrong. With `mode: propose` it writes that proposal and no
+   patch, whatever the first pass said.
 
-The first stage takes the second one's decision as given: one finding, one
-fix, no second problem. The model stays a plain call over the supplied files:
-it gets no tools and no repository search; callers and cross-file siblings
-only travel when the caller pre-supplies them, and the model reports
-`not_supplied` for what it could not see.
+The model gets no tools or repository search: cross-file context travels
+only when the caller pre-supplies it.
 
 ## When to use
 
-- A `lazy-review` finding is a bug, a risk or a cleanup that one edit answers
-- A review loop that turns findings into pull requests for a human to merge
-- A nightly "fix what the review found" job on a repository you own
-
-Not for a finding that needs an architectural change, and not for one whose
-quoted code is no longer in the checkout: the pipeline says so instead of
-inventing a patch — for the first, it returns the proposal.
+- A `lazy-review` finding is a bug, risk or cleanup one edit answers
+- A review loop that turns findings into draft pull requests for a human
+- Not for architectural changes or code missing from the checkout
 
 ## Configuration
 
@@ -82,20 +72,20 @@ tests in `source_files`.
 {
   "analysis": {
     "is_real": true,
-    "root_cause": "The SARIF formatter hardcodes the tool version as '0.4.0' instead of the action version.",
+    "root_cause": "The SARIF formatter hardcodes tool version '0.4.0'.",
     "file": "src/formatters/sarif.ts",
     "line": 176,
-    "explanation": "The quoted constant is used as the default for tool.driver.version.",
+    "explanation": "The constant sets the default for tool.driver.version.",
     "fixable": true,
     "confidence": 0.99,
     "claim_check": {
       "citation": "verified",
       "consequence": "reproduced",
-      "note": "src/formatters/sarif.ts:176 emits the literal 0.4.0 while the package is newer."
+      "note": "src/formatters/sarif.ts:176 emits 0.4.0."
     },
     "fix_shape": {
       "shape": "local",
-      "where": "The default belongs in format() where the tool version is assembled."
+      "where": "The default belongs in format()."
     }
   },
   "fix": {
@@ -109,28 +99,21 @@ tests in `source_files`.
     "explanation": "The default version now comes from the built package.",
     "test_path": "",
     "test_content": "",
-    "contract_check": "format() takes no inputs and returns a SARIF log whose tool.driver.version is the built package version; no errors, no side effects. Checked the default constant and every use of TOOL_VERSION_DEFAULT.",
+    "contract_check": "format() returns a SARIF log with tool.driver.version from the package; no errors or side effects.",
     "impact": {
-      "siblings": "No sibling formatter in the supplied file assembles a different version.",
+      "siblings": "No sibling formatter assembles a different version.",
       "callers": "not_supplied — caller files were not supplied.",
-      "contract": "All lines of format() match the stated contract after the edit."
+      "contract": "All lines of format() match the contract after the edit."
     },
     "confidence": 0.85
   }
 }
 ```
 
-When the analysis says the finding is not real or not fixable, `edits` is
-empty and `confidence` is 0.0. The caller stops.
-
-When the finding is real but not mechanically fixable, `fix` carries the
-proposal instead of a patch:
-
-```json
-"adr": {"problem": "…", "options": ["…", "…"], "cost": "…", "risk": "…",
-        "acceptance_criteria": ["…"], "what_kills_it": "…"}
-```
-
+When the finding is not real or not fixable, `edits` is empty, `confidence`
+is 0.0 and the caller stops. When it is real but not mechanically fixable,
+`fix` carries a proposal instead of a patch:
+`{"adr":{"problem":"…","options":["…","…"],"cost":"…","risk":"…","acceptance_criteria":["…"],"what_kills_it":"…"}}`.
 The proposal is for the caller to read, not to apply.
 
 ## The rule the caller enforces
@@ -154,57 +137,34 @@ agentsmarket pipeline install lazy-fix
 # → .agentsmarket/pipelines/lazy-fix@<version>/{pipeline.yaml, README.md, metadata.json}
 ```
 
-`MINIMAX_API_KEY` (or the key of the chosen provider) is read from the
-environment. The provider is the `provider` input and the model is the
-`model` input — `minimax` and `MiniMax-M3` by default.
-
-`opencode` is the Go gateway (`OPENCODE_API_KEY`, models such as
-`deepseek-v4.1-flash` and `minimax-m3`); `openrouter` takes one key for both
-halves of the loop.
+The provider key (`MINIMAX_API_KEY` by default) is read from the environment.
+`provider` defaults to `minimax` with model `MiniMax-M3`; `opencode` uses the
+Go gateway (`OPENCODE_API_KEY`, models such as `deepseek-v4.1-flash` and
+`minimax-m3`); `openrouter` takes one key for both halves of the loop.
 
 ## Usage in GitHub Actions
 
-```yaml
-- name: Install the fixer
-  run: agentsmarket pipeline install lazy-fix@<version>
-
-- name: Run the fixer
-  uses: agents-market/pipeline-action@<sha> # v0.6.0
-  env:
-    MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
-  with:
-    provider: minimax
-    model: MiniMax-M3
-    pipeline_file: .agentsmarket/pipelines/lazy-fix@<version>/pipeline.yaml
-    inputs_json: '{"finding":{...},"source_files":{"src/x.ts":"..."}}'
-```
-
-The reference wiring is `workflows/ai-issue-fix.yml` in
-`agents-market/github-workflows`: it reads a `lazy-review` issue, runs this
-pipeline, applies the edits, runs the tests, and opens a draft pull request.
+`workflows/ai-issue-fix.yml` in `agents-market/github-workflows` is the
+reference wiring: it reads a `lazy-review` issue, runs
+`agentsmarket pipeline install lazy-fix@<version>` through `pipeline-action`,
+applies the edits, runs the tests and opens a draft pull request. Pass the
+finding and `source_files` via `inputs_json`, and the provider key in `env`.
 
 ## Test findings
 
-A finding whose `category` is `test` says a behaviour is not asserted. The
-patch is green before it is offered, so the test has to fail on the code as it
-is now — which means the same patch carries the fix the missing test exposes.
-A patch that only adds or edits tests changes no behaviour and is refused by
-the caller. When the code already behaves correctly, a test would be green on
-the old code; the analysis says `fixable: false` instead of spending an
-attempt.
+A `test` finding asks for a missing assertion. A patch that only adds or
+edits tests changes no behaviour and is refused by the caller: the test must
+fail on the old code, so the patch carries the fix it exposes. When the code
+already behaves correctly, the analysis says `fixable: false`.
 
 ## What it will not do
 
-- **It does not invent a file.** If the finding points at code that was not
-  given, `fixable` is false and the explanation says what is missing.
-- **It does not write a diff.** A model-written diff does not apply; the
-  caller applies the snippets and owns the patch.
+- **It does not invent a file.** Missing code makes `fixable: false`.
+- **It does not write a diff.** The caller applies the exact snippets.
 - **It does not open anything.** No token, no branch, no pull request.
-- **It does not raise its own ceiling.** `max_files` bounds the diff; a fix
-  that needs more files is out of scope for this version.
-- **It does not open a test-only pull request.** A test that passes on the old
-  code guards nothing, so a finding that only asks for coverage is answered
-  with `fixable: false`, not with a patch.
+- **It does not exceed `max_files`.** Larger changes are out of scope.
+- **It does not open a test-only pull request.** A test that passes on the
+  old code guards nothing, so coverage-only findings get `fixable: false`.
 
 ## Pricing
 

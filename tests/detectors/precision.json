@@ -1,0 +1,41 @@
+{
+  "min_reviewed_rows": 10,
+  "min_precision": 1.0,
+  "rules": {
+    "doc-comment-mismatch": {
+      "reviewed_rows": 0,
+      "confirmed_defects": 0,
+      "repo_pr_range": "",
+      "date": "",
+      "notes": "Not measured on TS/JS pull requests yet; summary-only."
+    },
+    "lenient-number-parse": {
+      "reviewed_rows": 0,
+      "confirmed_defects": 0,
+      "repo_pr_range": "",
+      "date": "",
+      "notes": "Not measured on TS/JS pull requests yet; summary-only."
+    },
+    "float-base-units": {
+      "reviewed_rows": 0,
+      "confirmed_defects": 0,
+      "repo_pr_range": "",
+      "date": "",
+      "notes": "Not measured on TS/JS pull requests yet; summary-only."
+    },
+    "unbounded-accumulation": {
+      "reviewed_rows": 0,
+      "confirmed_defects": 0,
+      "repo_pr_range": "",
+      "date": "",
+      "notes": "Not measured on TS/JS pull requests yet; summary-only."
+    },
+    "in-place-file-write": {
+      "reviewed_rows": 0,
+      "confirmed_defects": 0,
+      "repo_pr_range": "",
+      "date": "",
+      "notes": "Not measured on TS/JS pull requests yet; summary-only."
+    }
+  }
+}
