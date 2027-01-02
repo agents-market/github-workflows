@@ -1,6 +1,6 @@
 ---
 name: code-review-security-audit
-version: 3.4.9
+version: 3.5.0
 description: 'AI security audit of code diffs — structured findings (severity, line, CWE, fix), aggregate summary with risk score, and prioritized remediation recommendations.'
 license: MIT
 author: agentsmarket-team
@@ -16,7 +16,7 @@ AI-powered **security audit** for pull request diffs.
 
 ## What it does
 
-Given a unified diff, `code-review-security-audit` runs four stages:
+Given a unified diff, `code-review-security-audit` runs five stages:
 
 1. **`pattern_scan`** — cheap pre-filter on the obvious classes: OWASP Top 10
    (injection, XSS, SSRF, broken auth), hardcoded secrets, insecure crypto.
@@ -26,13 +26,18 @@ Given a unified diff, `code-review-security-audit` runs four stages:
 3. **`gap_review`** — second pass. It reads the first pass's findings and looks
    for what that pass did not report. It repeats nothing: an already reported
    weakness is not reported again.
-4. **`aggregate`** — `overall_risk_score` (0-10), prioritized recommendations,
-   a markdown PR-comment report. Structured output.
+4. **`refute`** — fresh adversarial pass over both finding lists. Its only job
+   is disproof: a finding survives only when a concrete input/state reaches the
+   claimed failure; otherwise it lands in `rejected` with a reason.
+5. **`aggregate`** — `overall_risk_score` (0-10), prioritized recommendations,
+   a markdown PR-comment report. Structured output; counts only `verified`
+   survivors and lists rejected claims outside the counts.
 
 Every stage runs on the `model` input — `MiniMax-M3` by default.
 
-The consumer sees the union of both passes: findings from every stage,
-de-duplicated by file/line/class.
+The consumer sees the union of both passes after refutation: findings in
+`verified` are the only ones counted, de-duplicated by file/line/class; claims
+in `rejected` stay visible in the report so a reader can see why they dropped.
 
 ## When to use
 
@@ -87,6 +92,21 @@ lost three.
 
 Every finding includes `file` + `line` + `cwe_id` (when applicable), so the
 wrapper can post inline PR comments at the right location.
+
+## What changed in 3.5.0
+
+**A fresh refuter tries to disprove every finding before it is counted.**
+
+The finder passes are independent, but each finding is still one model's
+claim. The new `refute` stage reads the diff and both finding lists in a new
+context and returns `{verified, rejected}`: survivors are copied verbatim, and
+dropped claims carry a one-line `reason` and what the refuter checked. The
+rule defaults to rejected when no concrete failing input/state is constructed.
+
+`aggregate` scores and recommends from `verified` only, and keeps a short
+"Rejected claims" list at the end of `markdown_report` so a reviewer can see
+why a claim was dropped. Rejected claims are never findings and never counts.
+The cost is one more model call per review.
 
 ## What changed in 3.3.0
 
@@ -176,7 +196,7 @@ weaknesses, the pair finds 11.
 ## Pricing
 
 Free to download. On the server, a call costs the tokens the review uses —
-about $0.035 at four stages. The spend ceiling defaults to $1.00 per run
+about $0.035 at four stages (one more call since 3.5.0). The spend ceiling defaults to $1.00 per run
 (`cost.max_per_run_usdc`).
 
 ## License

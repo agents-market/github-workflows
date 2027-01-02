@@ -174,6 +174,23 @@ def main() -> int:
               str(loop_review.build_inputs(env, 1)))
         check('  zero means the schema maximum',
               loop_review.build_inputs(env, 0)['max_findings'] == 50)
+        check('  refutation is off by default',
+              loop_review.build_inputs(env, 1)['refute'] is False)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'loop.yaml'
+            path.write_text(
+                'version: 1\n'
+                'review:\n'
+                '  refute: true\n'
+            )
+            old = loop_review.POLICY_FILE
+            loop_review.POLICY_FILE = path
+            try:
+                enabled = loop_review.review_refute()
+            finally:
+                loop_review.POLICY_FILE = old
+        check('  the policy can enable refutation for a repository',
+              enabled is True and loop_review.build_inputs(env, 1, True)['refute'] is True)
 
     # ----------------------------------------------------------- dispatch
 
