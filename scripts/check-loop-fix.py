@@ -846,6 +846,82 @@ paths:
               and not any(path.startswith('release-wt/') for path in sent),
               ', '.join(sent))
 
+    @case('callers and cross-file siblings travel with the finding')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        (root / 'src').mkdir(parents=True)
+        (root / 'tests').mkdir()
+        (root / 'src' / 'stream.ts').write_text(
+            'export function cancelStream(id: string) {\n'
+            '  return id;\n'
+            '}\n')
+        (root / 'src' / 'caller.ts').write_text(
+            "import { cancelStream } from './stream';\n"
+            'export function stopStream(id: string) {\n'
+            '  return cancelStream(id);\n'
+            '}\n')
+        (root / 'src' / 'sibling.ts').write_text(
+            'export function cancelPool(id: string) {\n'
+            '  return id;\n'
+            '}\n')
+        (root / 'src' / 'unrelated.ts').write_text(
+            "export function renderPage() { return 'x'; }\n")
+        (root / 'tests' / 'stream.test.ts').write_text(
+            "import { cancelStream } from '../src/stream';\n"
+            'export const tested = cancelStream;\n')
+        (root / 'src' / '.env.ts').write_text(
+            'export const secret = cancelStream;\n')
+        (root / 'src' / 'oversized.ts').write_text(
+            'export const huge = cancelStream;\n' + 'x' * 130_000)
+        env = {'PROVIDER': 'minimax', 'MODEL': 'MiniMax-M3',
+               'TEST_COMMAND': 'npm test', 'REQUIRE_TEST': 'true', 'REPO_CONTEXT': ''}
+        finding = {'id': 'f' * 12, 'path': 'src/stream.ts',
+                   'start_line': 1, 'snippet': 'export function cancelStream(id: string) {',
+                   'severity': 'must_fix', 'title': 'cancel stream'}
+        inputs = loop_fix.build_inputs(root, finding, env)
+        sent = list(inputs['source_files'])
+        check('callers and cross-file siblings travel with the finding',
+              'src/caller.ts' in sent and 'src/sibling.ts' in sent,
+              ', '.join(sent))
+        check('  tests stay ahead of optional caller and sibling files',
+              'tests/stream.test.ts' in sent
+              and sent.index('tests/stream.test.ts') < sent.index('src/caller.ts')
+              and sent.index('tests/stream.test.ts') < sent.index('src/sibling.ts'),
+              ', '.join(sent))
+        check('  secrets, oversized files and unrelated files are not sent',
+              not any(path in sent for path in
+                      ('src/.env.ts', 'src/oversized.ts', 'src/unrelated.ts'))
+              and len(sent) <= loop_fix.MAX_SOURCE_FILES,
+              ', '.join(sent))
+
+    @case('files omitted by the cap are named in the context')
+    def _(tmp: Path) -> None:
+        root = tmp / 'repo'
+        (root / 'src').mkdir(parents=True)
+        (root / 'src' / 'stream.ts').write_text(
+            'export function cancelStream(id: string) {\n  return id;\n}\n')
+        for suffix in 'abcdef':
+            (root / 'src' / f'call-{suffix}.ts').write_text(
+                "import { cancelStream } from './stream';\n"
+                f"export function stop_{suffix}() {{ return cancelStream('{suffix}'); }}\n")
+        env = {'PROVIDER': 'minimax', 'MODEL': 'MiniMax-M3',
+               'TEST_COMMAND': 'npm test', 'REQUIRE_TEST': 'true', 'REPO_CONTEXT': ''}
+        finding = {'id': 'f' * 12, 'path': 'src/stream.ts',
+                   'start_line': 1, 'snippet': 'export function cancelStream(id: string) {',
+                   'severity': 'must_fix', 'title': 'cancel stream'}
+        inputs = loop_fix.build_inputs(root, finding, env)
+        sent = list(inputs['source_files'])
+        omitted = [f'src/call-{suffix}.ts' for suffix in 'abcdef'
+                   if f'src/call-{suffix}.ts' not in sent]
+        context = inputs['repo_context']
+        check('files omitted by the cap are named in the context',
+              len(sent) == loop_fix.MAX_SOURCE_FILES
+              and omitted
+              and all(rel in context for rel in omitted[:1])
+              and 'cap' in context.lower()
+              and 'not_supplied' in context,
+              f'sent={sent} context={context[-500:]}')
+
     @case('a finding about a test is proposed, not patched')
     def _(tmp: Path) -> None:
         values = {'autonomy': 'patch', 'path_rules': '[]'}
@@ -1180,6 +1256,23 @@ paths:
               and 'Test: tests/a.test.ts.' in reason
               and 'the test has to fail on the old code and pass on the patch'
               in reason, reason)
+
+    @case('a not-real refusal carries the evidence from the analysis')
+    def _(tmp: Path) -> None:
+        failure = tmp / 'last-failure.json'
+        failure.write_text(json.dumps({
+            'reason': 'the finding is not real in the current checkout',
+            'detail': 'calc.py:5 already returns the discounted price at line 9.\n',
+        }))
+        saved = loop_fix.FAILURE_FILE
+        loop_fix.FAILURE_FILE = failure
+        try:
+            reason = loop_fix.failure_reason()
+        finally:
+            loop_fix.FAILURE_FILE = saved
+        check('a not-real refusal carries the evidence from the analysis',
+              reason.startswith('the finding is not real in the current checkout')
+              and 'already returns the discounted price' in reason, reason)
 
     @case('a refusal that broke the suite carries no old-code class')
     def _(tmp: Path) -> None:

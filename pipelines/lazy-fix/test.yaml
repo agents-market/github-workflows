@@ -33,3 +33,13 @@ assertions:
     path: propose_fix.fix
   - type: exists
     path: propose_fix.fix.adr
+  - type: exists
+    path: analyze_finding.analysis.claim_check
+  - type: exists
+    path: analyze_finding.analysis.fix_shape
+  - type: exists
+    path: propose_fix.analysis.claim_check
+  - type: exists
+    path: propose_fix.fix.contract_check
+  - type: exists
+    path: propose_fix.fix.impact

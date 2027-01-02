@@ -116,7 +116,9 @@ CREATED: list[str] = []
 receipt = {
     'schema': 1,
     'finding': {},
-    'patch': {'files': [], 'sha256': None, 'bytes': 0},
+    'analysis': {'claim_check': None, 'fix_shape': None},
+    'patch': {'files': [], 'sha256': None, 'bytes': 0,
+              'contract_check': None, 'impact': None},
     'test': {'path': None, 'command': TEST_COMMAND, 'glob': TEST_GLOB,
              'require_test': REQUIRE_TEST},
     'gate': {'result': 'fail', 'reason': None,
@@ -310,6 +312,15 @@ def main() -> int:
     if not answer:
         fail('the pipeline returned no patch')
     analysis, fix = answer.get('analysis') or {}, answer.get('fix') or {}
+    # Record what the model says it verified and could not verify before any
+    # refusal, so a refusal receipt says which claim check failed or was
+    # unverifiable, not just that the gate said no.
+    receipt['analysis'] = {
+        'claim_check': analysis.get('claim_check'),
+        'fix_shape': analysis.get('fix_shape'),
+    }
+    receipt['patch']['contract_check'] = fix.get('contract_check')
+    receipt['patch']['impact'] = fix.get('impact')
     if (os.environ.get('AUTONOMY') or '') == 'propose':
         # The policy marked this path as one where a human decides: the rung
         # is checked before the model's verdict, because a proposal is the
@@ -532,6 +543,8 @@ def main() -> int:
         'files': sorted(set(APPLIED + CREATED)),
         'sha256': patch_hash,
         'bytes': len(diff.encode()),
+        'contract_check': fix.get('contract_check'),
+        'impact': fix.get('impact'),
     }
     receipt['gate']['result'] = 'pass'
 
