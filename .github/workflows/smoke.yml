@@ -86,7 +86,8 @@ jobs:
       # and a check that installs its own dependency is a check whose
       # dependency can go missing without anyone noticing.
       - name: Install the published runtime
-        run: npm install --no-save --no-audit --no-fund @agentsmarket/pipeline-runtime@latest yaml typescript
+        # TypeScript 7 ships no JS compiler API; the probe parser pins 5.
+        run: npm install --no-save --no-audit --no-fund @agentsmarket/pipeline-runtime@latest yaml typescript@5
 
       - name: The GitLab review renders what it says
         run: node scripts/check-gitlab-review.mjs
