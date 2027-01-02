@@ -15,9 +15,12 @@ assertions:
     # `agentsmarket pipeline test` was re-enabled, and it asserted a key the
     # pipeline never produced.
     path: pattern_scan.candidates
-  - type: gte
-    path: aggregate.summary.high_count
-    value: 1
+  - type: exists
+    # The refuter answers survivors and rejected claims separately. Only the
+    # survivors are findings; a rejected claim must never be counted.
+    path: refute.verified
+  - type: exists
+    path: refute.rejected
   - type: gte
     path: aggregate.summary.overall_risk_score
     value: 1

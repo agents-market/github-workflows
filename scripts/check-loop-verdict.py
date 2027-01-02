@@ -169,6 +169,9 @@ def main() -> int:
             'ref': REF,
             'attempt': ATTEMPT,
             'truncated': False,
+            'refuted': 0,
+            'refuter_model': 'MiniMax-M3',
+            'refuter_ref': REF,
         }
         body.update(overrides)
         return body
@@ -213,6 +216,40 @@ def main() -> int:
     check('  and the pipeline entry carries it',
           json.loads(written.get('pipelines') or '[]')[0].get('truncated') is True,
           written.get('pipelines', ''))
+
+    # Refuted and verified are different claims. The counts are survivors
+    # only; the refuted count and the refuter model/commit travel beside them
+    # so precision can be measured, never added to the finding counts.
+    code, out, written = verdicts(**{
+        f'verdict-{audit}': verdict(audit, refuted=3, refuter_model='MiniMax-M3'),
+        f'verdict-{style}': verdict(style, refuted=1, refuter_model='MiniMax-M3'),
+    })
+    check('refuted counts are carried without becoming findings', code == 0, out)
+    pipeline_entries = json.loads(written.get('pipelines') or '[]')
+    check('  every pipeline entry carries its refuted count',
+          [entry.get('refuted') for entry in pipeline_entries] == [3, 1],
+          written.get('pipelines', ''))
+    check('  and the refuter model and commit',
+          all(entry.get('refuter') == {'model': 'MiniMax-M3', 'ref': REF}
+              for entry in pipeline_entries),
+          written.get('pipelines', ''))
+    check('  while the finding counts stay empty',
+          json.loads(written.get('finding_counts') or '{}') ==
+          {'critical': 0, 'high': 0, 'medium': 0, 'low': 0} and
+          written.get('status') == 'passed',
+          written.get('finding_counts', ''))
+
+    for bad_name, bad in [
+        ('a negative refuted count', {'refuted': -1}),
+        ('a refuted count that is not a number', {'refuted': 'many'}),
+        ('an empty refuter model', {'refuter_model': ''}),
+        ('a refuter that judged another commit', {'refuter_ref': 'd' * 40}),
+    ]:
+        code, out, written = verdicts(**{
+            f'verdict-{audit}': verdict(audit, **bad),
+            f'verdict-{style}': verdict(style),
+        })
+        check(f'{bad_name} fails the run', code != 0, out)
 
     # A finding below the action's own threshold is still a finding: the
     # action's `fail_on` decides whether the *job* is red, not whether the
@@ -350,7 +387,9 @@ def main() -> int:
         """Run the step that writes a verdict; return what it wrote."""
         with tempfile.TemporaryDirectory() as directory:
             environment = {'PATH': os.environ.get('PATH', ''),
-                           'TRUNCATED': 'false'}
+                           'TRUNCATED': 'false',
+                           'REFUTED': '0',
+                           'REFUTER_MODEL': 'MiniMax-M3'}
             environment.update(env)
             environment['RUNNER_TEMP'] = directory
             done = subprocess.run(
@@ -381,6 +420,40 @@ def main() -> int:
               str(body.get('attempt')) == ATTEMPT, str(body.get('attempt')))
         check('  and says the diff was not truncated',
               body.get('truncated') is False, str(body.get('truncated')))
+
+    code, out, body = write_verdict({
+        'SLUG': slug,
+        'STATUS': 'passed',
+        'MAX_SEVERITY': '',
+        'FAILED_COUNT': '0',
+        'COUNTS': json.dumps({}),
+        'REF': REF,
+        'ATTEMPT': ATTEMPT,
+        'REFUTED': '2',
+        'REFUTER_MODEL': 'MiniMax-M3',
+    })
+    check('a verdict carries the refuted count and refuter model/commit',
+          code == 0 and body is not None and body.get('refuted') == 2
+          and body.get('refuter_model') == 'MiniMax-M3'
+          and body.get('refuter_ref') == REF,
+          out + json.dumps(body or {}))
+
+    for bad_name, bad in [
+        ('a negative refuted count', {'REFUTED': '-1'}),
+        ('a refuted count that is not a number', {'REFUTED': 'many'}),
+        ('a missing refuter model', {'REFUTER_MODEL': ''}),
+    ]:
+        code, out, _body = write_verdict({
+            'SLUG': slug,
+            'STATUS': 'passed',
+            'MAX_SEVERITY': '',
+            'FAILED_COUNT': '0',
+            'COUNTS': json.dumps({}),
+            'REF': REF,
+            'ATTEMPT': ATTEMPT,
+            **bad,
+        })
+        check(f'{bad_name} is refused', code != 0, out)
 
     code, out, body = write_verdict({
         'SLUG': slug,
@@ -684,6 +757,94 @@ def main() -> int:
           data['review'].get('diff_truncated') is True
           and data['review']['status'] == 'blocked',
           json.dumps(data.get('review', {})))
+
+    # The diff review's refute stage: a fresh pass between the finders and
+    # aggregate whose only job is disproof. Aggregate counts verified only;
+    # rejected claims stay in the report and out of the counts.
+    pipeline_path = ROOT / 'pipelines' / 'code-review-security-audit' / 'pipeline.yaml'
+    pipeline = yaml.safe_load(pipeline_path.read_text())
+    stages = pipeline.get('stages') or []
+    ids = [stage.get('id') for stage in stages]
+    check('the diff review has a refute stage after gap_review and before aggregate',
+          'refute' in ids and 'gap_review' in ids and 'aggregate' in ids
+          and ids.index('gap_review') < ids.index('refute') < ids.index('aggregate'),
+          ' -> '.join(str(i) for i in ids))
+    refute = next((stage for stage in stages if stage.get('id') == 'refute'), {})
+    aggregate_stage = next((stage for stage in stages if stage.get('id') == 'aggregate'), {})
+    schema = refute.get('output_schema') or {}
+    check('the refuter answers verified and rejected',
+          schema.get('type') == 'object'
+          and sorted(schema.get('required') or []) == ['rejected', 'verified'],
+          json.dumps(schema))
+    refute_prompt = (refute.get('prompt') or '') + '\n' + (refute.get('system') or '')
+    check('the refuter defaults to rejected without a concrete failure',
+          'Default to rejected' in refute_prompt
+          and 'concrete input or state' in refute_prompt
+          and 'do not invent' in refute_prompt.lower(),
+          refute_prompt[:200])
+    check('aggregate depends on the refuter and counts only verified',
+          list(aggregate_stage.get('depends_on') or []) == ['refute']
+          and '$stages.refute.output' in (aggregate_stage.get('prompt') or '')
+          and 'ONLY `verified`' in (aggregate_stage.get('prompt') or ''),
+          json.dumps(aggregate_stage.get('depends_on')))
+    check('aggregate keeps rejected claims visible outside the counts',
+          'Rejected claims' in (aggregate_stage.get('prompt') or '')
+          and 'never count them' in (aggregate_stage.get('prompt') or ''),
+          'aggregate prompt')
+    test_spec = yaml.safe_load((ROOT / 'pipelines' / 'code-review-security-audit'
+                                / 'test.yaml').read_text())
+    asserted = {item.get('path') for item in test_spec.get('assertions') or []}
+    check('the pipeline test names the refuter outputs',
+          {'refute.verified', 'refute.rejected'} <= asserted,
+          ', '.join(sorted(str(path) for path in asserted)))
+
+    # Refuted claims are not survivors: they never block, and the receipt
+    # keeps their count and the refuter's model/commit for measurement.
+    with tempfile.TemporaryDirectory() as directory:
+        receipt = Path(directory) / 'loop-receipt.json'
+        receipt.write_text(json.dumps({'schema': 1, 'gate': {'result': 'pass'}}))
+        pipelines = [
+            {'pipeline': audit, 'status': 'passed', 'max_severity': None,
+             'finding_counts': {'critical': 0, 'high': 0, 'medium': 0, 'low': 0},
+             'refuted': 2,
+             'refuter': {'model': 'MiniMax-M3', 'ref': REF},
+             'truncated': False},
+            {'pipeline': style, 'status': 'passed', 'max_severity': None,
+             'finding_counts': {'critical': 0, 'high': 0, 'medium': 0, 'low': 0},
+             'refuted': 1,
+             'refuter': {'model': 'MiniMax-M3', 'ref': REF},
+             'truncated': False},
+        ]
+        code, out, written = policy({
+            'REVIEW_STATUS': 'passed',
+            'REVIEW_COUNTS': json.dumps({}),
+            'REVIEW_MAX_SEVERITY': '',
+            'REVIEW_REF': REF,
+            'REVIEW_PIPELINES': json.dumps(pipelines),
+            'REVIEW_BLOCK_ON': json.dumps(['critical']),
+            'REVIEW_ADVISORY_ON': json.dumps(['low']),
+            'RECEIPT_FILE': str(receipt),
+        })
+        data = json.loads(receipt.read_text())
+    check('refuted claims alone do not block a patch',
+          code == 0 and written.get('status') == 'clean' and written.get('blocked') == '',
+          f'{written.get("status", "")} {out}')
+    check('  the receipt carries the refuted count', data['review'].get('refuted') == 3,
+          json.dumps(data.get('review', {})))
+    check('  and the refuter model/commit per pipeline',
+          all(entry.get('refuted') in (2, 1)
+              and entry.get('refuter', {}).get('model') == 'MiniMax-M3'
+              and entry.get('refuter', {}).get('ref') == REF
+              for entry in data['review'].get('pipelines', [])),
+          json.dumps(data.get('review', {}).get('pipelines')))
+
+    code, out, written = policy({
+        'REVIEW_STATUS': 'passed',
+        'REVIEW_COUNTS': json.dumps({}),
+        'REVIEW_BLOCK_ON': json.dumps(['critical']),
+        'REVIEW_PIPELINES': json.dumps([{'pipeline': audit, 'refuted': -1}]),
+    })
+    check('a pipeline entry with a bad refuted count fails the run', code != 0, out)
 
     print(f'\n{checks} checks, {failures} failures')
     return 1 if failures else 0
