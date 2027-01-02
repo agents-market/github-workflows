@@ -156,6 +156,13 @@ jobs:
       - name: The proof gate classifies only assertion failures as proof
         run: python3 scripts/check-loop-proof.py
 
+      # The proof gate's probes are report-only: mutation on changed
+      # functions, sibling scan for a missing guard and the repo's own
+      # base/head matrix. The fixtures are throwaway repositories with a fake
+      # test runner; nothing here needs a network, a token or a model.
+      - name: The proof gate's probes report without changing the verdict
+        run: python3 scripts/check-loop-probes.py
+
       # Deterministic detectors are zero-key and report-only: the fixture gate
       # (no-op/crash/hang and base-copy decoy), the precision-first inline
       # policy, the runner's base suppression/caps/posting and the workflow

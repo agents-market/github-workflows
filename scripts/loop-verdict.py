@@ -34,7 +34,8 @@ The interface is the environment, like the gate's:
   REVIEW_STATUS       passed | failed | missing
   REVIEW_TRUNCATED    true → the diff was sliced at 48 KB and the review saw part of it
   REVIEW_REF          the commit the review ran against
-  REVIEW_PIPELINES    JSON list, one entry per pipeline
+  REVIEW_PIPELINES    JSON list, one entry per pipeline; each entry carries its
+                      refuted count and the refuter's model and commit
   REVIEW_BLOCK_ON     JSON list of severities that block the patch
   REVIEW_ADVISORY_ON  JSON list of severities that are only reported
   REVIEW_ON_DIFF      false → the review never blocks, only reports
@@ -129,6 +130,17 @@ def main() -> int:
     worst = max((RANK[s] for s, n in counted.items() if n and s in RANK), default=0)
     review_status = (os.environ.get('REVIEW_STATUS') or 'missing').strip()
     truncated = (os.environ.get('REVIEW_TRUNCATED') or '').strip().lower() == 'true'
+    pipelines = json_env('REVIEW_PIPELINES', [])
+    if not isinstance(pipelines, list):
+        sys.exit('::error::REVIEW_PIPELINES is not a list')
+    refuted_total = 0
+    for entry in pipelines:
+        if not isinstance(entry, dict):
+            sys.exit('::error::REVIEW_PIPELINES has an entry that is not an object')
+        value = entry.get('refuted', 0)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            sys.exit(f'::error::a pipeline reported a refuted count that is not a count: {value!r}')
+        refuted_total += value
 
     # Only two statuses mean the review finished: the review passed, or the
     # review failed its own threshold. Anything else — including the empty
@@ -167,7 +179,8 @@ def main() -> int:
             'block_on': block_on,
             'advisory_on': advisory_on,
             'diff_truncated': truncated,
-            'pipelines': json_env('REVIEW_PIPELINES', []),
+            'refuted': refuted_total,
+            'pipelines': pipelines,
         }
         Path(receipt_path).write_text(json.dumps(receipt, indent=2) + '\n')
         patched = True
