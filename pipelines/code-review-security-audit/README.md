@@ -110,50 +110,25 @@ The cost is one more model call per review.
 
 ## What changed in 3.3.0
 
-**A second review pass, told what the first one found.**
-
-One pass found eight of the eleven weaknesses planted in this repository's
-fixture, and which eight changed from run to run: a single review is a sample,
-not a census. The new `gap_review` stage reads the first pass's output
-(`$stages.deep_review.output`) and is asked for the gaps only.
-
-Measured on the fixture: the first pass finds 8, the second finds the missing 3
-(open redirect, prototype pollution, ReDoS), and the union covers 11 of 11. In
-the worst runs the second pass adds a finding the reader does not need; it never
-removes one.
-
-Two rules keep the second pass from repeating itself: a weakness is the same
-weakness when it is the same code, even under a different CWE id; and a
-weakness is reported only where you can point at the line where something wrong
-happens — the absence of a control is not a finding. This pipeline finds bugs in
-the code; it is not a policy checker.
-
-The cost is one more model call per review.
+**A second review pass, told what the first one found.** `gap_review` reads
+`deep_review`'s output and reports only gaps; on the fixture the pair covered
+11 of 11 planted weaknesses where one pass found 8. A weakness counts once when
+it is the same code, even under another CWE id, and only at a line where
+something wrong happens — not a missing control. One extra model call.
 
 ## What changed in 3.2.0
 
-**`cwe_id` is drawn from the official catalogue, and `pattern_scan` no longer
-guesses one.** The scanner used to name a weakness class from memory — ids never
-checked against anything. Now `deep_review` picks the id from a closed list: the
-MITRE catalogue, snapshot `2026-10-23`, 269 entries, embedded in the prompt. If nothing in the list describes the weakness, `cwe_id` is
-`null`; an id outside the list is impossible by construction. The scanner emits
-no id at all — it is a pre-filter.
-
-Verifying the ids is still the consumer's job: a closed list removes invented
-ids, it does not prove an id is the *right* one. The reference workflow here
-checks every id against the same list and prints the official name and the MITRE
-link next to the finding.
+**`cwe_id` is drawn from the closed MITRE catalogue** (snapshot 2026-10-23,
+269 entries) instead of memory. `deep_review` picks an id or `null`;
+`pattern_scan` emits none. The reference workflow checks ids and links the
+official name; a closed list still does not prove the id is right.
 
 ## Breaking change in 3.0.0
 
-**The pipeline no longer counts findings.** `summary` is now
-`{overall_risk_score}`; `pattern_scan` returns `candidates`, not `findings`.
-A model asked to count a list it is writing gets it wrong, and a wrong count is
-worse than no count — count the array yourself, or read `findings_count_json`
-from the action. **Every finding also carries the file it is in**: before 3.0.0
-the stages did not ask for it, and the consumer dropped every finding with a
-line but no file — silently, and without counting it. On this repository that
-meant the audit posted no inline comments at all, ever.
+**The pipeline no longer counts findings.** `summary` is `{overall_risk_score}`;
+`pattern_scan` returns `candidates`. Count the `findings` array or read
+`findings_count_json` from the action. Every finding also carries `file`;
+before 3.0.0, findings with a line but no file were silently dropped.
 
 ## Installation
 
