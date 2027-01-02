@@ -119,6 +119,16 @@ def make_repo(tmp: Path, calc: str = BASE_CALC, extra: dict[str, str] | None = N
     return repo
 
 
+CLAIM_CHECK = {
+    'citation': 'verified',
+    'consequence': 'reproduced',
+    'note': 'calc.py:6 returns price unchanged; the finding quote matches.',
+}
+FIX_SHAPE = {'shape': 'local', 'where': 'keep the discount rule in discount()'}
+CONTRACT_CHECK = 'discount(price) returns the discounted price; no errors or side effects.'
+IMPACT = {'siblings': 'not_supplied', 'callers': 'not_supplied',
+          'contract': 'checked every line of discount()'}
+
 ADR = {
     'problem': 'The discount rule is spread over three call sites.',
     'options': ['One function that owns the rule.',
@@ -131,13 +141,16 @@ ADR = {
 
 
 def result(edits, test_path=None, test_content=None, confidence=0.9,
-           is_real=True, fixable=True, adr=None):
+           is_real=True, fixable=True, adr=None, claim_check=None,
+           fix_shape=None):
     fix = {
         'confidence': confidence,
         'explanation': 'the smallest patch',
         'edits': edits,
         'test_path': test_path,
         'test_content': test_content,
+        'contract_check': CONTRACT_CHECK,
+        'impact': IMPACT,
     }
     if adr is not None:
         fix['adr'] = adr
@@ -146,6 +159,8 @@ def result(edits, test_path=None, test_content=None, confidence=0.9,
             'is_real': is_real,
             'fixable': fixable,
             'explanation': 'checked by the fixture',
+            'claim_check': claim_check or CLAIM_CHECK,
+            'fix_shape': fix_shape or FIX_SHAPE,
         },
         'fix': fix,
     }
@@ -702,6 +717,72 @@ exit 1
         check('the receipt names the rung and the path rule that chose it',
               data['autonomy'] == {'rung': 'manual', 'rule': '**/payments*',
                                    'paths_sha': 'a' * 64}, json.dumps(data['autonomy']))
+
+    @case('the receipt records what the model checked and could not see')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        _, _, receipt, _ = run_gate(repo, result(
+            [{'file': 'calc.py', 'old_snippet': 'return price',
+              'new_snippet': 'return price * 0.9'}],
+            test_path='tests/test_discount.py', test_content=NEW_TEST,
+        ))
+        data = json.loads(receipt.read_text())
+        check('the receipt records what the model checked and could not see',
+              data.get('analysis') == {'claim_check': CLAIM_CHECK,
+                                       'fix_shape': FIX_SHAPE}
+              and data['patch'].get('contract_check') == CONTRACT_CHECK
+              and data['patch'].get('impact') == IMPACT,
+              json.dumps({'analysis': data.get('analysis'), 'patch': data.get('patch')}))
+
+        refused_tmp = tmp / 'refused'
+        refused_tmp.mkdir()
+        refused_repo = make_repo(refused_tmp)
+        _, _, refused_receipt, _ = run_gate(
+            refused_repo, result([], confidence=0.0, is_real=False, fixable=False))
+        refused = json.loads(refused_receipt.read_text())
+        check('  a refusal still records the claim check and fix shape',
+              refused['gate']['result'] == 'fail'
+              and refused.get('analysis') == {'claim_check': CLAIM_CHECK,
+                                              'fix_shape': FIX_SHAPE},
+              json.dumps(refused.get('analysis')))
+
+    @case('a real defect with a wrong citation is still fixed')
+    def _(tmp: Path) -> None:
+        repo = make_repo(tmp)
+        mismatch = {
+            'citation': 'wrong',
+            'consequence': 'not_reproducible',
+            'note': 'the cited section is not in this file; the defect itself is.',
+        }
+        done, failure, receipt, _ = run_gate(
+            repo,
+            result(
+                [{'file': 'calc.py', 'old_snippet': 'return price',
+                  'new_snippet': 'return price * 0.9'}],
+                test_path='tests/test_discount.py', test_content=NEW_TEST,
+                claim_check=mismatch,
+            ))
+        data = json.loads(receipt.read_text())
+        check('a real defect with a wrong citation is still fixed',
+              done.returncode == 0
+              and data['gate']['result'] == 'pass'
+              and data.get('analysis', {}).get('claim_check') == mismatch,
+              done.stdout + done.stderr + json.dumps(data.get('analysis')))
+
+        refused_tmp = tmp / 'claimed-false'
+        refused_tmp.mkdir()
+        refused_repo = make_repo(refused_tmp)
+        _, _, refused_receipt, _ = run_gate(
+            refused_repo,
+            result([], confidence=0.0, is_real=False, fixable=False,
+                   claim_check=mismatch))
+        refused = json.loads(refused_receipt.read_text())
+        check('  a false claim writes no patch and records the evidence',
+              refused['gate']['result'] == 'fail'
+              and refused.get('patch', {}).get('files') == []
+              and refused.get('analysis', {}).get('claim_check') == mismatch,
+              json.dumps({'patch': refused.get('patch'),
+                          'analysis': refused.get('analysis')}))
 
     @case('a new test path cannot escape the repository or enter a denied directory')
     def _(tmp: Path) -> None:

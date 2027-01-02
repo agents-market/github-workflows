@@ -1,6 +1,6 @@
 ---
 name: lazy-fix
-version: 0.1.7
+version: 0.2.0
 description: 'Turns one review finding into one mechanical patch and, when asked, a test — the exact old snippet and its replacement, for the caller to apply. When it cannot be patched — or the caller asks for a proposal — it returns the proposal a human decides on. Knows nothing about GitHub.'
 license: MIT
 author: agentsmarket-team
@@ -24,17 +24,30 @@ that replace them, and the caller applies them.
 
 1. **`analyze_finding`** — is the finding real in the code it was given? The
    quoted lines are the evidence: when they are not in the file, or do not
-   support the claim, `is_real` is false and there is nothing to fix.
+   support the claim, `is_real` is false and there is nothing to fix. It also
+   records `claim_check` (the reviewer's citation and claimed consequence
+   verified independently, with a note) and `fix_shape` (where the invariant
+   belongs: local fix, sibling sweep, caller impact or a human decision). A
+   wrong citation or unreachable consequence does not make a real defect
+   unreal.
 2. **`propose_fix`** — the patch: one to `max_files` edits, each an exact
    `old_snippet` and its `new_snippet`, plus an explanation and a test when
-   one is asked for. When the finding is not mechanically fixable it writes no
-   patch and returns the **proposal** instead: the problem, two options, the
-   cost, the risk, the acceptance criteria, and what would prove it wrong.
-   With `mode: propose` it writes that proposal and no patch, whatever the
-   first pass said.
+   one is asked for. Before editing it checks sibling functions and callers
+   for parity and reliance, and after editing it states the touched
+   function's full contract in `contract_check` and records what it compared
+   in `impact` (`siblings`, `callers`, `contract`) — or `not_supplied` when
+   the file was not given. A general invariant test asserts the rule across
+   every branch/pool/mode, not only the reported symptom. When the finding
+   is not mechanically fixable it writes no patch and returns the
+   **proposal** instead: the problem, two options, the cost, the risk, the
+   acceptance criteria, and what would prove it wrong. With `mode: propose`
+   it writes that proposal and no patch, whatever the first pass said.
 
 The first stage takes the second one's decision as given: one finding, one
-fix, no second problem.
+fix, no second problem. The model stays a plain call over the supplied files:
+it gets no tools and no repository search; callers and cross-file siblings
+only travel when the caller pre-supplies them, and the model reports
+`not_supplied` for what it could not see.
 
 ## When to use
 
@@ -74,7 +87,16 @@ tests in `source_files`.
     "line": 176,
     "explanation": "The quoted constant is used as the default for tool.driver.version.",
     "fixable": true,
-    "confidence": 0.99
+    "confidence": 0.99,
+    "claim_check": {
+      "citation": "verified",
+      "consequence": "reproduced",
+      "note": "src/formatters/sarif.ts:176 emits the literal 0.4.0 while the package is newer."
+    },
+    "fix_shape": {
+      "shape": "local",
+      "where": "The default belongs in format() where the tool version is assembled."
+    }
   },
   "fix": {
     "edits": [
@@ -87,6 +109,12 @@ tests in `source_files`.
     "explanation": "The default version now comes from the built package.",
     "test_path": "",
     "test_content": "",
+    "contract_check": "format() takes no inputs and returns a SARIF log whose tool.driver.version is the built package version; no errors, no side effects. Checked the default constant and every use of TOOL_VERSION_DEFAULT.",
+    "impact": {
+      "siblings": "No sibling formatter in the supplied file assembles a different version.",
+      "callers": "not_supplied — caller files were not supplied.",
+      "contract": "All lines of format() match the stated contract after the edit."
+    },
     "confidence": 0.85
   }
 }

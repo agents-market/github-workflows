@@ -188,6 +188,14 @@ jobs:
       - name: A pipeline declares what its last stage produces
         run: node scripts/check-pipeline-outputs.mjs
 
+      # lazy-fix's output_schema is what makes the review-respond fields
+      # (claim_check, fix_shape, contract_check, impact) come back at all;
+      # a prompt rule alone is forgotten on the next paraphrase. The same
+      # check fails on the old 0.1.7 pipeline, and test.yaml must assert the
+      # new fields in mock mode.
+      - name: The lazy-fix contract requires its review fields
+        run: node scripts/check-lazy-fix-contract.mjs
+
       # The audit was measured for the first time in November 2026, and every
       # measurement was a number without an answer: "the pipeline found 7
       # findings on this diff". The corpus in fixtures/security-audit/ is the
